@@ -1,0 +1,9 @@
+Package: com.local.modmenu
+Name: ModMenu
+Version: 1.0.0
+Architecture: iphoneos-arm64
+Description: UIKit overlay mod menu template
+Maintainer: Local
+Author: Local
+Section: Tweaks
+Depends: mobilesubstrate (>= 0.9.5000)
