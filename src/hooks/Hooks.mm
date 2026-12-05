@@ -1,41 +1,154 @@
-#import <mach-o/dyld.h>
-#import <substrate.h>
+#import <Foundation/Foundation.h>
+#import <objc/runtime.h>
+#import <stdint.h>
 #import "hooks/Hooks.h"
 #import "ui/ModMenuView.h"
 
-static uintptr_t imageBase(void) {
-    static uintptr_t base = 0;
-    if (base == 0) {
-        base = (uintptr_t)_dyld_get_image_header(0);
+static NSMutableDictionary<NSString *, NSValue *> *origIMPs(void) {
+    static NSMutableDictionary<NSString *, NSValue *> *dict = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        dict = [NSMutableDictionary dictionary];
+    });
+    return dict;
+}
+
+static NSString *impKey(Class cls, SEL sel) {
+    return [NSString stringWithFormat:@"%s::%s", class_getName(cls), sel_getName(sel)];
+}
+
+static void swizzleSelector(Class cls, SEL sel, IMP replacement) {
+    Method m = class_getInstanceMethod(cls, sel);
+    if (!m) {
+        return;
     }
-    return base;
+    IMP orig = method_setImplementation(m, replacement);
+    origIMPs()[impKey(cls, sel)] = [NSValue valueWithPointer:(const void *)orig];
 }
 
-void hookOffset(uintptr_t offset, void *replacement, void **original) {
-    MSHookFunction((void *)(imageBase() + offset), replacement, original);
-}
-
-static void (*orig_onGameDataModelLoadedSwapSurface)(void *self);
-static void (*orig_leaveUGCGameInternal)(void *self, uint64_t param_2, int param_3, void *param_4);
-
-static void hook_onGameDataModelLoadedSwapSurface(void *self) {
-    uint8_t ready = *(uint8_t *)((uintptr_t)self + 0x740);
-    void *dm = *(void **)((uintptr_t)self + 0x728);
-    uint8_t hasSurface = *(uint8_t *)((uintptr_t)self + 0xa70) & 1;
-
-    orig_onGameDataModelLoadedSwapSurface(self);
-
-    if (ready == 1 && dm != NULL && hasSurface != 0) {
-        [ModMenuManager showMenu];
+static uintptr_t (*lookupOrig0Ptr(id self, SEL _cmd))(id, SEL) {
+    Class cls = [self class];
+    while (cls) {
+        NSValue *val = origIMPs()[impKey(cls, _cmd)];
+        if (val) {
+            return (uintptr_t (*)(id, SEL))[val pointerValue];
+        }
+        cls = class_getSuperclass(cls);
     }
+    return NULL;
 }
 
-static void hook_leaveUGCGameInternal(void *self, uint64_t param_2, int param_3, void *param_4) {
+static uintptr_t (*lookupOrig1Ptr(id self, SEL _cmd))(id, SEL, uintptr_t) {
+    Class cls = [self class];
+    while (cls) {
+        NSValue *val = origIMPs()[impKey(cls, _cmd)];
+        if (val) {
+            return (uintptr_t (*)(id, SEL, uintptr_t))[val pointerValue];
+        }
+        cls = class_getSuperclass(cls);
+    }
+    return NULL;
+}
+
+static uintptr_t (*lookupOrig2Ptr(id self, SEL _cmd))(id, SEL, uintptr_t, uintptr_t) {
+    Class cls = [self class];
+    while (cls) {
+        NSValue *val = origIMPs()[impKey(cls, _cmd)];
+        if (val) {
+            return (uintptr_t (*)(id, SEL, uintptr_t, uintptr_t))[val pointerValue];
+        }
+        cls = class_getSuperclass(cls);
+    }
+    return NULL;
+}
+
+static uintptr_t hook_joinOnePtr(id self, SEL _cmd, uintptr_t a) {
+    uintptr_t (*orig)(id, SEL, uintptr_t) = lookupOrig1Ptr(self, _cmd);
+    uintptr_t res = orig ? orig(self, _cmd, a) : 0;
+    [ModMenuManager showMenu];
+    return res;
+}
+
+static uintptr_t hook_joinTwoPtr(id self, SEL _cmd, uintptr_t a, uintptr_t b) {
+    uintptr_t (*orig)(id, SEL, uintptr_t, uintptr_t) = lookupOrig2Ptr(self, _cmd);
+    uintptr_t res = orig ? orig(self, _cmd, a, b) : 0;
+    [ModMenuManager showMenu];
+    return res;
+}
+
+static uintptr_t hook_leaveZeroPtr(id self, SEL _cmd) {
     [ModMenuManager unloadMenu];
-    orig_leaveUGCGameInternal(self, param_2, param_3, param_4);
+    uintptr_t (*orig)(id, SEL) = lookupOrig0Ptr(self, _cmd);
+    return orig ? orig(self, _cmd) : 0;
+}
+
+static uintptr_t hook_leaveOnePtr(id self, SEL _cmd, uintptr_t a) {
+    [ModMenuManager unloadMenu];
+    uintptr_t (*orig)(id, SEL, uintptr_t) = lookupOrig1Ptr(self, _cmd);
+    return orig ? orig(self, _cmd, a) : 0;
+}
+
+static BOOL classDeclaresSelector(Class cls, SEL sel) {
+    unsigned int count = 0;
+    Method *methods = class_copyMethodList(cls, &count);
+    BOOL found = NO;
+    for (unsigned int i = 0; i < count; i++) {
+        if (method_getName(methods[i]) == sel) {
+            found = YES;
+            break;
+        }
+    }
+    if (methods) {
+        free(methods);
+    }
+    return found;
 }
 
 void installHooks(void) {
-    hookOffset(0x0013d518, (void *)hook_onGameDataModelLoadedSwapSurface, (void **)&orig_onGameDataModelLoadedSwapSurface);
-    hookOffset(0x0013b074, (void *)hook_leaveUGCGameInternal, (void **)&orig_leaveUGCGameInternal);
+    SEL join1a = @selector(joinGameSucceeded:);
+    SEL join2a = @selector(launchUGCGameWithModel:surfaceSettings:);
+    SEL join2b = @selector(launchUGCGameWithParameters:UIView:);
+    SEL join2c = @selector(ugcGameLuaWillStart:joinGameParams:);
+
+    SEL leave0a = @selector(ugcGameWillClose);
+    SEL leave0b = @selector(luaAppDidReturn);
+    SEL leave1a = @selector(leaveUGCGame:);
+    SEL leave1b = @selector(gotRBDidLeaveGameNotification:);
+    SEL leave1c = @selector(didObserveGameWillCloseSignal:);
+
+    unsigned int classCount = 0;
+    Class *classes = objc_copyClassList(&classCount);
+    for (unsigned int i = 0; i < classCount; i++) {
+        Class cls = classes[i];
+        if (classDeclaresSelector(cls, join1a)) {
+            swizzleSelector(cls, join1a, (IMP)hook_joinOnePtr);
+        }
+        if (classDeclaresSelector(cls, join2a)) {
+            swizzleSelector(cls, join2a, (IMP)hook_joinTwoPtr);
+        }
+        if (classDeclaresSelector(cls, join2b)) {
+            swizzleSelector(cls, join2b, (IMP)hook_joinTwoPtr);
+        }
+        if (classDeclaresSelector(cls, join2c)) {
+            swizzleSelector(cls, join2c, (IMP)hook_joinTwoPtr);
+        }
+        if (classDeclaresSelector(cls, leave0a)) {
+            swizzleSelector(cls, leave0a, (IMP)hook_leaveZeroPtr);
+        }
+        if (classDeclaresSelector(cls, leave0b)) {
+            swizzleSelector(cls, leave0b, (IMP)hook_leaveZeroPtr);
+        }
+        if (classDeclaresSelector(cls, leave1a)) {
+            swizzleSelector(cls, leave1a, (IMP)hook_leaveOnePtr);
+        }
+        if (classDeclaresSelector(cls, leave1b)) {
+            swizzleSelector(cls, leave1b, (IMP)hook_leaveOnePtr);
+        }
+        if (classDeclaresSelector(cls, leave1c)) {
+            swizzleSelector(cls, leave1c, (IMP)hook_leaveOnePtr);
+        }
+    }
+    if (classes) {
+        free(classes);
+    }
 }
