@@ -1,0 +1,6 @@
+toolchain/
+dist/
+*.dylib
+*.o
+.theos/
+packages/

@@ -6,8 +6,8 @@ include $(THEOS)/makefiles/common.mk
 
 TWEAK_NAME = ModMenu
 
-ModMenu_FILES = Tweak.xm OverrideMenu.mm ModMenuView.mm
+ModMenu_FILES = src/Tweak.mm src/hooks/Hooks.mm src/menu/OverrideMenu.mm src/ui/ModMenuView.mm
 ModMenu_FRAMEWORKS = UIKit Foundation CoreGraphics
-ModMenu_CFLAGS = -fobjc-arc
+ModMenu_CFLAGS = -fobjc-arc -Isrc
 
 include $(THEOS_MAKE_PATH)/tweak.mk

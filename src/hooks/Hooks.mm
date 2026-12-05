@@ -1,9 +1,19 @@
-#import <UIKit/UIKit.h>
 #import <mach-o/dyld.h>
-#import <stdint.h>
 #import <substrate.h>
-#import "ModMenuView.h"
-#import "OverrideMenu.h"
+#import "hooks/Hooks.h"
+#import "ui/ModMenuView.h"
+
+static uintptr_t imageBase(void) {
+    static uintptr_t base = 0;
+    if (base == 0) {
+        base = (uintptr_t)_dyld_get_image_header(0);
+    }
+    return base;
+}
+
+void hookOffset(uintptr_t offset, void *replacement, void **original) {
+    MSHookFunction((void *)(imageBase() + offset), replacement, original);
+}
 
 static void (*orig_onGameDataModelLoadedSwapSurface)(void *self);
 static void (*orig_leaveUGCGameInternal)(void *self, uint64_t param_2, int param_3, void *param_4);
@@ -25,18 +35,7 @@ static void hook_leaveUGCGameInternal(void *self, uint64_t param_2, int param_3,
     orig_leaveUGCGameInternal(self, param_2, param_3, param_4);
 }
 
-%ctor {
-    [OverrideMenu configure];
-
-    uintptr_t base = (uintptr_t)_dyld_get_image_header(0);
-    MSHookFunction(
-        (void *)(base + 0x0013d518),
-        (void *)hook_onGameDataModelLoadedSwapSurface,
-        (void **)&orig_onGameDataModelLoadedSwapSurface
-    );
-    MSHookFunction(
-        (void *)(base + 0x0013b074),
-        (void *)hook_leaveUGCGameInternal,
-        (void **)&orig_leaveUGCGameInternal
-    );
+void installHooks(void) {
+    hookOffset(0x0013d518, (void *)hook_onGameDataModelLoadedSwapSurface, (void **)&orig_onGameDataModelLoadedSwapSurface);
+    hookOffset(0x0013b074, (void *)hook_leaveUGCGameInternal, (void **)&orig_leaveUGCGameInternal);
 }

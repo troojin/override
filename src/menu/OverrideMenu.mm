@@ -1,6 +1,6 @@
 #import <UIKit/UIKit.h>
-#import "OverrideMenu.h"
-#import "ModMenuView.h"
+#import "menu/OverrideMenu.h"
+#import "ui/ModMenuView.h"
 
 @implementation OverrideMenu
 
