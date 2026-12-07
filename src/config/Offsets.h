@@ -1,0 +1,601 @@
+#pragma once
+#include <stddef.h>
+#include <stdint.h>
+#include <string.h>
+
+namespace OverrideOffsets {
+
+struct VersionOffsets {
+    const char * shortVersion;
+    uintptr_t taskSchedulerPtr;
+    uintptr_t taskSchedulerMutex;
+    uintptr_t taskSchedulerJobs;
+    uintptr_t mutexLock;
+    uintptr_t mutexUnlock;
+    uintptr_t whsjVtable;
+    uintptr_t whsjScriptContext;
+    uintptr_t whsjIsNonLuaApp;
+    size_t whsjStepSlot;
+    uintptr_t scriptContextState0;
+    uintptr_t scriptContextStride;
+    uintptr_t scriptContextParent;
+    uintptr_t scriptContextOwner;
+    uintptr_t scriptContextThreadMap;
+    uintptr_t dataModelType;
+    uintptr_t scriptWeakThreadRef;
+    bool stateUsesXor;
+    uintptr_t getSingleSurfaceApp;
+    uintptr_t singleSurfaceIsInGame;
+    uintptr_t scriptContextRunScript;
+    uintptr_t luauLoad;
+    uintptr_t opcodeTable;
+    uintptr_t setProtoCapabilities;
+    uintptr_t spawnCFunction;
+    uintptr_t sandboxThread;
+    uintptr_t taskSpawn;
+    uintptr_t luaMVisitGco;
+    uintptr_t luaSNewLstr;
+    uintptr_t luaFNewLclosure;
+    uintptr_t luaFNewCclosure;
+    uintptr_t luaFCopyProto;
+    uintptr_t luaAToObject;
+    uintptr_t luaXPush;
+    uintptr_t luaXMove;
+    uintptr_t luaNewThread;
+    uintptr_t luaGetTop;
+    uintptr_t luaSetTop;
+    uintptr_t luaRemove;
+    uintptr_t luaInsert;
+    uintptr_t luaReplace;
+    uintptr_t luaPushValue;
+    uintptr_t luaType;
+    uintptr_t luaTypename;
+    uintptr_t luaIsCFunction;
+    uintptr_t luaIsLFunction;
+    uintptr_t luaIsNumber;
+    uintptr_t luaIsString;
+    uintptr_t luaIsUserdata;
+    uintptr_t luaToNumberX;
+    uintptr_t luaToIntegerX;
+    uintptr_t luaToBoolean;
+    uintptr_t luaToLString;
+    uintptr_t luaObjLen;
+    uintptr_t luaToCFunction;
+    uintptr_t luaToUserdata;
+    uintptr_t luaToUserdataTagged;
+    uintptr_t luaPushNil;
+    uintptr_t luaPushNumber;
+    uintptr_t luaPushInteger;
+    uintptr_t luaPushLString;
+    uintptr_t luaPushString;
+    uintptr_t luaPushVFString;
+    uintptr_t luaPushCClosureK;
+    uintptr_t luaPushBoolean;
+    uintptr_t luaPushLightUserdata;
+    uintptr_t luaPushThread;
+    uintptr_t luaGetTable;
+    uintptr_t luaGetField;
+    uintptr_t luaRawGetField;
+    uintptr_t luaRawGet;
+    uintptr_t luaRawGetI;
+    uintptr_t luaCreateTable;
+    uintptr_t luaSetReadOnly;
+    uintptr_t luaGetReadOnly;
+    uintptr_t luaSetSafeEnv;
+    uintptr_t luaGetMetatable;
+    uintptr_t luaGetFenv;
+    uintptr_t luaSetTable;
+    uintptr_t luaSetField;
+    uintptr_t luaRawSetField;
+    uintptr_t luaRawSet;
+    uintptr_t luaRawSetI;
+    uintptr_t luaRawSetPTagged;
+    uintptr_t luaSetMetatable;
+    uintptr_t luaSetFenv;
+    uintptr_t luaCall;
+    uintptr_t luaPCall;
+    uintptr_t luaDCall;
+    uintptr_t luaDCallYield;
+    uintptr_t luaDPcall;
+    uintptr_t luaFCall;
+    uintptr_t luaGetThreadData;
+    uintptr_t luaSetThreadData;
+    uintptr_t luaNext;
+    uintptr_t luaNewUserdataTaggedMetatable;
+    uintptr_t luaGetUpvalue;
+    uintptr_t luaSetUpvalue;
+    uintptr_t luaRef;
+    uintptr_t luaUnref;
+    uintptr_t luaGetRef;
+    uintptr_t luaGetUserdataTag;
+    uintptr_t luaCloneFunction;
+    uintptr_t luaNamecallAtom;
+    uintptr_t luaGetInfo;
+    uintptr_t luaGetLocal;
+    uintptr_t instanceTagPtr;
+    uintptr_t luaSignalTagPtr;
+    uintptr_t taskSchedulerTargetFpsPtr;
+    uintptr_t taskSchedulerGetMaxFps;
+    uintptr_t flogRegistryPtr;
+    uintptr_t flogLookupBool;
+    uintptr_t flogLookupInt;
+    uintptr_t luaSerializerDeserialize;
+    uintptr_t luaSerializerDecompress;
+    uintptr_t protectedStringGet;
+    uintptr_t contentIdResolvePath;
+    uintptr_t toInstance;
+    uintptr_t pushInstance;
+    uintptr_t toLuaSignal;
+    uintptr_t luaSignalConnect;
+    uintptr_t luaSignalOnce;
+    uintptr_t luaSignalWait;
+    uintptr_t luaBridgeIndex;
+    uintptr_t luaBridgeNewIndex;
+    uintptr_t instanceOnIndex;
+    uintptr_t instanceOnNewIndex;
+    uintptr_t getInstancePropsMap;
+    uintptr_t findPropertyDescriptor;
+    uint32_t instanceDescriptorOffset;
+    uint32_t instanceReflectionOffset;
+    uint32_t instanceChildrenOffset;
+    uint32_t propEntryKindOffset;
+    uint32_t propEntrySlotOffset;
+    uint32_t propEntryFlagsOffset;
+    uint32_t luaStateStatus;
+    uint32_t luaStateBaseCi;
+    uint32_t luaStateNamecall;
+    uint32_t luaStateUserdata;
+    uint32_t luaStateGt;
+    uint32_t luaStateCi;
+    uint32_t luaStateGlobal;
+    uint32_t luaStateStack;
+    uint32_t luaStateBase;
+    uint32_t luaStateTop;
+    uint32_t callInfoFunc;
+    uint32_t callInfoStride;
+    uint32_t closureStacksize;
+    uint32_t closureNupvalues;
+    uint32_t closureIsC;
+    uint32_t closureEnv;
+    uint32_t closureDebugname;
+    uint32_t closureCont;
+    uint32_t closureF;
+    uint32_t closureCUpvals;
+    uint32_t closureP;
+    uint32_t closureLUprefs;
+    uint32_t protoP;
+    uint32_t protoSource;
+    uint32_t protoCodeEntry;
+    uint32_t protoCaps;
+    uint32_t protoDebugname;
+    uint32_t protoLocvars;
+    uint32_t protoUpvalues;
+    uint32_t protoK;
+    uint32_t protoCode;
+    uint32_t protoLineinfo;
+    uint32_t protoLinegaplog2;
+    uint32_t protoLinedefined;
+    uint32_t protoSizeCode;
+    uint32_t protoSizeP;
+    uint32_t protoSizeK;
+    uint32_t protoSizeUpvalues;
+    uint32_t protoNumparams;
+    uint32_t protoIsVararg;
+    uint32_t protoNups;
+    uint32_t tableLsizenode;
+    uint32_t tableReadonly;
+    uint32_t tableSafeenv;
+    uint32_t tableSizearray;
+    uint32_t tableMetatable;
+    uint32_t tableArray;
+    uint32_t tableNode;
+    uint32_t udataMetatable;
+    uint32_t upvalV;
+    uint32_t upvalValue;
+    uint32_t tstringData;
+    uint32_t extraShared;
+    uint32_t extraIdentity;
+    uint32_t extraCapabilities;
+    uint32_t extraScript;
+    uint32_t globalRegistry;
+};
+
+static constexpr VersionOffsets kOffsets2748 = {
+    "2.748.1526",
+    0x64FFF20,
+    0x98,
+    0xD0,
+    0x41ED308,
+    0x41ED290,
+    0x60F2700,
+    0x1B0,
+    0x180,
+    9,
+    0x3F8,
+    0x2F0,
+    0x60,
+    0xF8,
+    0x738,
+    0x520,
+    0x140,
+    true,
+    0x138DB4,
+    0x138A4C,
+    0x3AC8FBC,
+    0x183E670,
+    0x54F46E0,
+    0x3A8D5F8,
+    0x3A6B294,
+    0x3ACF168,
+    0x3A72DE8,
+    0x183344C,
+    0x1835654,
+    0x182B82C,
+    0x182B94C,
+    0x182B518,
+    0x181AB5C,
+    0x181ADE8,
+    0x181AEB4,
+    0x181AF9C,
+    0x181B0A8,
+    0x181B0B8,
+    0x181B1F8,
+    0x181B288,
+    0x181B33C,
+    0x181B478,
+    0x181B554,
+    0x181B5BC,
+    0x181B5E0,
+    0x181B658,
+    0x181B6D0,
+    0x181B750,
+    0x181B770,
+    0x181B9A8,
+    0x181BA48,
+    0x181BB88,
+    0x181BC04,
+    0x181BFD0,
+    0x181C078,
+    0x181C0F0,
+    0x181C170,
+    0x181C3E4,
+    0x181C450,
+    0x181C4D4,
+    0x181C668,
+    0x181C734,
+    0x181C77C,
+    0x181C85C,
+    0x181C9C4,
+    0x181CA48,
+    0x181CAD0,
+    0x181CB70,
+    0x181CC14,
+    0x181CD38,
+    0x181CE4C,
+    0x181CEF4,
+    0x181D0EC,
+    0x181D1B8,
+    0x181D230,
+    0x181D288,
+    0x181D2F8,
+    0x181D43C,
+    0x181D54C,
+    0x181D5D4,
+    0x181D698,
+    0x181D79C,
+    0x181D878,
+    0x181D958,
+    0x181DA48,
+    0x181DB48,
+    0x181DC14,
+    0x181DD20,
+    0x182A654,
+    0x182A4E4,
+    0x182AFE4,
+    0x181DE10,
+    0x181E234,
+    0x181E23C,
+    0x181E4B8,
+    0x181E924,
+    0x181EAC4,
+    0x181EC6C,
+    0x181F028,
+    0x181F1C8,
+    0x181F330,
+    0x181F3D4,
+    0x181F52C,
+    0x181F940,
+    0x1829774,
+    0x182972C,
+    0x6279C98,
+    0x6279CA8,
+    0x62515C0,
+    0x27688E0,
+    0x6501848,
+    0x27AF9AC,
+    0x27AF738,
+    0x3A58AEC,
+    0x3A59190,
+    0x27C2C8C,
+    0xD48624,
+    0x39B498C,
+    0x3A27774,
+    0x39B49D4,
+    0x3A48AD0,
+    0x3A4928C,
+    0x3A49454,
+    0x3A27940,
+    0x3A27AD8,
+    0x39B539C,
+    0x39B590C,
+    0x39B38A8,
+    0x39B8960,
+    0x18,
+    0xD8,
+    0x70,
+    0x18,
+    0x1C,
+    0x20,
+    0x3,
+    0x20,
+    0x28,
+    0x48,
+    0x50,
+    0x58,
+    0x68,
+    0x70,
+    0x78,
+    0x80,
+    0x8,
+    0x30,
+    0x3,
+    0x4,
+    0x6,
+    0x10,
+    0x18,
+    0x20,
+    0x28,
+    0x30,
+    0x18,
+    0x20,
+    0x10,
+    0x18,
+    0x20,
+    0x28,
+    0x40,
+    0x48,
+    0x50,
+    0x70,
+    0x78,
+    0x88,
+    0x9C,
+    0xA8,
+    0xAC,
+    0xB4,
+    0xB8,
+    0xBC,
+    0x4,
+    0x5,
+    0x7,
+    0x4,
+    0x5,
+    0x6,
+    0x8,
+    0x10,
+    0x20,
+    0x28,
+    0x8,
+    0x8,
+    0x10,
+    0x18,
+    0x18,
+    0x30,
+    0x48,
+    0x68,
+    0x4C48,
+};
+
+static constexpr VersionOffsets kOffsets2747 = {
+    "2.747.1486",
+    0x64A18A0,
+    0x98,
+    0xD0,
+    0x41199A0,
+    0x4119928,
+    0x60E0A38,
+    0x1B0,
+    0x0,
+    9,
+    0x240,
+    0x308,
+    0x60,
+    0xF8,
+    0x0,
+    0x520,
+    0x140,
+    false,
+    0x0,
+    0x0,
+    0x0,
+    0x1878C3C,
+    0x555B750,
+    0x3AC9268,
+    0x3AA6554,
+    0x0,
+    0x0,
+    0x0,
+    0x0,
+    0x0,
+    0x0,
+    0x0,
+    0x0,
+    0x0,
+    0x0,
+    0x1855294,
+    0x185539C,
+    0x18553AC,
+    0x0,
+    0x0,
+    0x0,
+    0x0,
+    0x0,
+    0x0,
+    0x0,
+    0x0,
+    0x0,
+    0x0,
+    0x0,
+    0x0,
+    0x0,
+    0x0,
+    0x1855EF8,
+    0x0,
+    0x0,
+    0x0,
+    0x0,
+    0x0,
+    0x0,
+    0x0,
+    0x0,
+    0x0,
+    0x0,
+    0x0,
+    0x0,
+    0x0,
+    0x0,
+    0x0,
+    0x0,
+    0x0,
+    0x0,
+    0x0,
+    0x0,
+    0x0,
+    0x0,
+    0x0,
+    0x0,
+    0x0,
+    0x0,
+    0x0,
+    0x0,
+    0x0,
+    0x0,
+    0x0,
+    0x0,
+    0x0,
+    0x0,
+    0x0,
+    0x0,
+    0x0,
+    0x0,
+    0x0,
+    0xCFFCF8,
+    0x0,
+    0x0,
+    0x0,
+    0x0,
+    0x0,
+    0x0,
+    0x0,
+    0x0,
+    0x0,
+    0x0,
+    0x0,
+    0x0,
+    0x0,
+    0x0,
+    0x0,
+    0x0,
+    0x0,
+    0x0,
+    0x0,
+    0x0,
+    0x0,
+    0x0,
+    0x0,
+    0x0,
+    0x0,
+    0x0,
+    0x0,
+    0x0,
+    0x0,
+    0x0,
+    0x0,
+    0x0,
+    0x0,
+    0x0,
+    0x0,
+    0x0,
+    0x18,
+    0xD8,
+    0x70,
+    0x18,
+    0x1C,
+    0x20,
+    0x3,
+    0x20,
+    0x28,
+    0x48,
+    0x50,
+    0x58,
+    0x68,
+    0x70,
+    0x78,
+    0x80,
+    0x8,
+    0x30,
+    0x3,
+    0x4,
+    0x6,
+    0x10,
+    0x18,
+    0x20,
+    0x28,
+    0x30,
+    0x18,
+    0x20,
+    0x10,
+    0x18,
+    0x20,
+    0x28,
+    0x40,
+    0x48,
+    0x50,
+    0x70,
+    0x78,
+    0x88,
+    0x9C,
+    0xA8,
+    0xAC,
+    0xB4,
+    0xB8,
+    0xBC,
+    0x4,
+    0x5,
+    0x7,
+    0x4,
+    0x5,
+    0x6,
+    0x8,
+    0x10,
+    0x20,
+    0x28,
+    0x8,
+    0x8,
+    0x10,
+    0x18,
+    0x18,
+    0x30,
+    0x48,
+    0x68,
+    0x4C48,
+};
+
+inline const VersionOffsets *findOffsetsForVersion(const char *shortVersion) {
+    if (shortVersion != nullptr) {
+        if (strncmp(shortVersion, "2.748.", 6) == 0) return &kOffsets2748;
+        if (strncmp(shortVersion, "2.747.", 6) == 0) return &kOffsets2747;
+    }
+    return &kOffsets2748;
+}
+
+}

@@ -1,0 +1,2130 @@
+#include "runtime/OverrideEnvAPI.h"
+#include "runtime/OverrideEnvInternal.h"
+
+#import <CommonCrypto/CommonDigest.h>
+#import <Foundation/Foundation.h>
+#import <UIKit/UIKit.h>
+
+#include <dlfcn.h>
+#include <mach-o/dyld.h>
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+#include <algorithm>
+#include <string>
+#include <unordered_map>
+#include <unordered_set>
+#include <vector>
+
+OverrideLuaAPI gEnvLua = {};
+bool gEnvRegistered = false;
+int gGenvRef = 0;
+int gRenvRef = 0;
+
+namespace {
+
+struct SavedClosureSnapshot {
+    int origRef = 0;
+    int hookRef = 0;
+    int targetRef = 0;
+    uint8_t origIsC = 0;
+    uint8_t origNup = 0;
+    uint8_t origStack = 0;
+    void *origEnv = nullptr;
+    void *origDebugname = nullptr;
+    void *origCont = nullptr;
+    void *origF = nullptr;
+    void *origProto = nullptr;
+};
+
+struct OthFrame {
+    lua_State *origThread = nullptr;
+    int rootRef = 0;
+};
+
+struct DebugOverrideEntry {
+    bool hasName = false;
+    bool hasLine = false;
+    bool hasSource = false;
+    std::string name;
+    int line = 0;
+    std::string source;
+};
+
+static std::unordered_map<const void *, SavedClosureSnapshot> gHookedClosures;
+static std::unordered_set<const void *> gExecutorClosures;
+static std::unordered_map<const void *, int> gNewCClosures;
+static std::unordered_map<const void *, DebugOverrideEntry> gDebugOverrides;
+static std::unordered_map<lua_State *, std::vector<OthFrame>> gOthStacks;
+static int gHookTrampolineProtoRef = 0;
+static uintptr_t gSelfImageStart = 0;
+static uintptr_t gSelfImageEnd = 0;
+
+static void initSelfImageRange(void) {
+    if (gSelfImageStart != 0) {
+        return;
+    }
+    Dl_info info = {};
+    if (dladdr(reinterpret_cast<const void *>(&OverrideRegisterEnvAPI), &info) && info.dli_fbase) {
+        gSelfImageStart = reinterpret_cast<uintptr_t>(info.dli_fbase);
+        gSelfImageEnd = gSelfImageStart + 0x2000000ULL;
+    }
+}
+
+static bool isAddressInSelfImage(const void *ptr) {
+    if (!ptr) {
+        return false;
+    }
+    initSelfImageRange();
+    uintptr_t addr = reinterpret_cast<uintptr_t>(ptr);
+    if (gSelfImageStart == 0 || addr < gSelfImageStart || addr >= gSelfImageEnd) {
+        return false;
+    }
+    Dl_info info = {};
+    return dladdr(ptr, &info) != 0 && info.dli_fbase == reinterpret_cast<void *>(gSelfImageStart);
+}
+
+static int luaUpvalueIndex(int n) {
+    return -10003 - n;
+}
+
+static void *currentRunningClosure(lua_State *L) {
+    const auto *off = gEnvLua.offsets;
+    uint8_t *ci = *reinterpret_cast<uint8_t **>(reinterpret_cast<uint8_t *>(L) + off->luaStateCi);
+    if (!ci) {
+        return nullptr;
+    }
+    auto *funcTv = *reinterpret_cast<OverrideTValue **>(ci + off->callInfoFunc);
+    if (!funcTv || funcTv->tt != OVERRIDE_LUA_TFUNCTION) {
+        return nullptr;
+    }
+    return reinterpret_cast<void *>(funcTv->value);
+}
+
+static int passthroughCont(lua_State *L, int status) {
+    (void)status;
+    return gEnvLua.gettop(L);
+}
+
+static int newcclosureCont(lua_State *L, int status) {
+    (void)status;
+    return gEnvLua.gettop(L);
+}
+
+static int newcclosureEntry(lua_State *L) {
+    const auto *off = gEnvLua.offsets;
+    uint8_t *cl = reinterpret_cast<uint8_t *>(currentRunningClosure(L));
+    if (!cl) {
+        return envRaiseError(L, "newcclosure missing active closure");
+    }
+    int targetRef = envGetNewCClosureTargetRef(cl);
+    if (targetRef != 0) {
+        gEnvLua.getref(L, targetRef);
+    } else {
+        uint8_t nup = *reinterpret_cast<uint8_t *>(cl + off->closureNupvalues);
+        if (nup < 1) {
+            return envRaiseError(L, "newcclosure missing target upvalue");
+        }
+        auto *upv = reinterpret_cast<OverrideTValue *>(cl + off->closureCUpvals);
+        envPushValueOrNil(L, &upv[0]);
+    }
+    gEnvLua.insert(L, 1);
+    void *funcPtr = gEnvLua.toobject(L, 1);
+    gEnvLua.luaD_call(L, funcPtr, OVERRIDE_LUA_MULTRET, 1);
+    uint8_t st = *reinterpret_cast<uint8_t *>(reinterpret_cast<uint8_t *>(L) + off->luaStateStatus);
+    if (st == OVERRIDE_LUA_YIELD || st == OVERRIDE_LUA_BREAK) {
+        return -1;
+    }
+    return gEnvLua.gettop(L);
+}
+
+static int hookedCClosureEntry(lua_State *L) {
+    const auto *off = gEnvLua.offsets;
+    void *cl = currentRunningClosure(L);
+    auto it = gHookedClosures.find(cl);
+    if (it == gHookedClosures.end() || it->second.hookRef == 0) {
+        return envRaiseError(L, "hooked closure missing replacement");
+    }
+    gEnvLua.getref(L, it->second.hookRef);
+    gEnvLua.insert(L, 1);
+    void *funcPtr = gEnvLua.toobject(L, 1);
+    gEnvLua.luaD_call(L, funcPtr, OVERRIDE_LUA_MULTRET, 1);
+    uint8_t st = *reinterpret_cast<uint8_t *>(reinterpret_cast<uint8_t *>(L) + off->luaStateStatus);
+    if (st == OVERRIDE_LUA_YIELD || st == OVERRIDE_LUA_BREAK) {
+        return -1;
+    }
+    return gEnvLua.gettop(L);
+}
+
+static void *getHookTrampolineClosure(lua_State *L) {
+    if (gHookTrampolineProtoRef == 0) {
+        static const char kShimSrc[] = "return function(...) return _OVERRIDE_HOOK_TARGET(...) end";
+        if (gEnvLua.compile_and_load(L, kShimSrc, sizeof(kShimSrc) - 1, "=OverrideHookShim") != 0) {
+            gEnvLua.settop(L, -2);
+            return nullptr;
+        }
+        gEnvLua.set_proto_caps(L, -1, &OVERRIDE_FULL_CAPS);
+        if (envSafePCall(L, 0, 1, 0) != 0) {
+            gEnvLua.settop(L, -2);
+            return nullptr;
+        }
+        gHookTrampolineProtoRef = gEnvLua.ref(L, -1);
+        gEnvLua.settop(L, -2);
+    }
+    gEnvLua.getref(L, gHookTrampolineProtoRef);
+    OverrideTValue *tv = reinterpret_cast<OverrideTValue *>(gEnvLua.toobject(L, -1));
+    void *res = (tv && tv->tt == OVERRIDE_LUA_TFUNCTION) ? reinterpret_cast<void *>(tv->value) : nullptr;
+    gEnvLua.settop(L, -2);
+    return res;
+}
+
+static void restoreClosureFromSnapshot(lua_State *L, void *targetCl, const SavedClosureSnapshot &snap) {
+    const auto *off = gEnvLua.offsets;
+    uint8_t *dst = reinterpret_cast<uint8_t *>(targetCl);
+    gEnvLua.getref(L, snap.origRef);
+    OverrideTValue *origTv = reinterpret_cast<OverrideTValue *>(gEnvLua.toobject(L, -1));
+    uint8_t *src = (origTv && origTv->tt == OVERRIDE_LUA_TFUNCTION) ? reinterpret_cast<uint8_t *>(origTv->value) : nullptr;
+    *reinterpret_cast<uint8_t *>(dst + off->closureIsC) = snap.origIsC;
+    *reinterpret_cast<uint8_t *>(dst + off->closureNupvalues) = snap.origNup;
+    *reinterpret_cast<uint8_t *>(dst + off->closureStacksize) = snap.origStack;
+    *reinterpret_cast<void **>(dst + off->closureEnv) = snap.origEnv;
+    if (snap.origIsC) {
+        *reinterpret_cast<void **>(dst + off->closureDebugname) = snap.origDebugname;
+        *reinterpret_cast<void **>(dst + off->closureCont) = snap.origCont;
+        *reinterpret_cast<void **>(dst + off->closureF) = snap.origF;
+        if (src) {
+            for (uint8_t i = 0; i < snap.origNup; i++) {
+                auto *dUp = reinterpret_cast<OverrideTValue *>(dst + off->closureCUpvals) + i;
+                auto *sUp = reinterpret_cast<OverrideTValue *>(src + off->closureCUpvals) + i;
+                *dUp = *sUp;
+            }
+        }
+    } else {
+        *reinterpret_cast<void **>(dst + off->closureP) = snap.origProto;
+        if (src) {
+            for (uint8_t i = 0; i < snap.origNup; i++) {
+                auto *dUp = reinterpret_cast<OverrideTValue *>(dst + off->closureLUprefs) + i;
+                auto *sUp = reinterpret_cast<OverrideTValue *>(src + off->closureLUprefs) + i;
+                *dUp = *sUp;
+            }
+        }
+    }
+    gEnvLua.settop(L, -2);
+}
+
+static void *resolveClosureOrLevel(lua_State *L, int idx, int *outLevel = nullptr) {
+    const auto *off = gEnvLua.offsets;
+    int t = gEnvLua.type(L, idx);
+    if (t == OVERRIDE_LUA_TFUNCTION) {
+        if (outLevel) {
+            *outLevel = -1;
+        }
+        auto *tv = reinterpret_cast<OverrideTValue *>(gEnvLua.toobject(L, idx));
+        return tv ? reinterpret_cast<void *>(tv->value) : nullptr;
+    }
+    if (t == OVERRIDE_LUA_TNUMBER) {
+        int isnum = 0;
+        int level = gEnvLua.tointegerx(L, idx, &isnum);
+        if (!isnum || level < 0) {
+            return nullptr;
+        }
+        uint8_t *baseCi = *reinterpret_cast<uint8_t **>(reinterpret_cast<uint8_t *>(L) + off->luaStateBaseCi);
+        uint8_t *ci = *reinterpret_cast<uint8_t **>(reinterpret_cast<uint8_t *>(L) + off->luaStateCi);
+        ptrdiff_t depth = (ci - baseCi) / static_cast<ptrdiff_t>(off->callInfoStride);
+        if (level > depth) {
+            return nullptr;
+        }
+        if (outLevel) {
+            *outLevel = level;
+        }
+        uint8_t *targetCi = ci - level * static_cast<ptrdiff_t>(off->callInfoStride);
+        auto *funcTv = *reinterpret_cast<OverrideTValue **>(targetCi + off->callInfoFunc);
+        if (!funcTv || funcTv->tt != OVERRIDE_LUA_TFUNCTION) {
+            return nullptr;
+        }
+        return reinterpret_cast<void *>(funcTv->value);
+    }
+    return nullptr;
+}
+
+static uint8_t *resolveCallInfoAtLevel(lua_State *L, int level) {
+    const auto *off = gEnvLua.offsets;
+    uint8_t *baseCi = *reinterpret_cast<uint8_t **>(reinterpret_cast<uint8_t *>(L) + off->luaStateBaseCi);
+    uint8_t *ci = *reinterpret_cast<uint8_t **>(reinterpret_cast<uint8_t *>(L) + off->luaStateCi);
+    if (!baseCi || !ci || level < 0) {
+        return nullptr;
+    }
+    ptrdiff_t depth = (ci - baseCi) / static_cast<ptrdiff_t>(off->callInfoStride);
+    if (level > depth) {
+        return nullptr;
+    }
+    return ci - level * static_cast<ptrdiff_t>(off->callInfoStride);
+}
+
+static void hashProtoRecursive(CC_SHA512_CTX *ctx, const uint8_t *proto) {
+    const auto *off = gEnvLua.offsets;
+    if (!proto) {
+        return;
+    }
+    uint8_t params = *reinterpret_cast<const uint8_t *>(proto + off->protoNumparams);
+    uint8_t vararg = *reinterpret_cast<const uint8_t *>(proto + off->protoIsVararg);
+    uint8_t nups = *reinterpret_cast<const uint8_t *>(proto + off->protoNups);
+    CC_SHA384_Update(ctx, &params, 1);
+    CC_SHA384_Update(ctx, &vararg, 1);
+    CC_SHA384_Update(ctx, &nups, 1);
+
+    int32_t sizecode = *reinterpret_cast<const int32_t *>(proto + off->protoSizeCode);
+    const uint8_t *code = *reinterpret_cast<const uint8_t *const *>(proto + off->protoCode);
+    CC_SHA384_Update(ctx, &sizecode, sizeof(sizecode));
+    if (code && sizecode > 0) {
+        CC_SHA384_Update(ctx, code, static_cast<CC_LONG>(sizecode) * 4);
+    }
+
+    int32_t sizek = *reinterpret_cast<const int32_t *>(proto + off->protoSizeK);
+    const OverrideTValue *k = *reinterpret_cast<const OverrideTValue *const *>(proto + off->protoK);
+    CC_SHA384_Update(ctx, &sizek, sizeof(sizek));
+    if (k && sizek > 0) {
+        for (int32_t i = 0; i < sizek; i++) {
+            int32_t tt = k[i].tt;
+            CC_SHA384_Update(ctx, &tt, sizeof(tt));
+            if (tt == OVERRIDE_LUA_TBOOLEAN) {
+                uint32_t b = static_cast<uint32_t>(k[i].value & 1);
+                CC_SHA384_Update(ctx, &b, sizeof(b));
+            } else if (tt == OVERRIDE_LUA_TNUMBER) {
+                CC_SHA384_Update(ctx, &k[i].value, sizeof(uint64_t));
+            } else if (tt == OVERRIDE_LUA_TVECTOR) {
+                CC_SHA384_Update(ctx, &k[i].value, 12);
+            } else if (tt == OVERRIDE_LUA_TSTRING) {
+                const uint8_t *ts = reinterpret_cast<const uint8_t *>(k[i].value);
+                if (ts) {
+                    uint32_t slen = *reinterpret_cast<const uint32_t *>(ts + 0x14);
+                    const char *sdata = reinterpret_cast<const char *>(ts + off->tstringData);
+                    CC_SHA384_Update(ctx, &slen, sizeof(slen));
+                    CC_SHA384_Update(ctx, sdata, slen);
+                }
+            }
+        }
+    }
+
+    int32_t sizep = *reinterpret_cast<const int32_t *>(proto + off->protoSizeP);
+    const uint8_t *const *subs = *reinterpret_cast<const uint8_t *const *const *>(proto + off->protoP);
+    CC_SHA384_Update(ctx, &sizep, sizeof(sizep));
+    if (subs && sizep > 0) {
+        for (int32_t i = 0; i < sizep; i++) {
+            hashProtoRecursive(ctx, subs[i]);
+        }
+    }
+}
+
+static int l_checkcaller(lua_State *L) {
+    gEnvLua.pushboolean(L, envIsExecutorThread(L) ? 1 : 0);
+    return 1;
+}
+
+static int l_isourthread(lua_State *L) {
+    lua_State *target = L;
+    if (gEnvLua.gettop(L) >= 1 && gEnvLua.type(L, 1) == OVERRIDE_LUA_TTHREAD) {
+        auto *tv = reinterpret_cast<OverrideTValue *>(gEnvLua.toobject(L, 1));
+        if (tv) {
+            target = reinterpret_cast<lua_State *>(tv->value);
+        }
+    }
+    gEnvLua.pushboolean(L, envIsExecutorThread(target) ? 1 : 0);
+    return 1;
+}
+
+static int l_getcallingscript(lua_State *L) {
+    if (envIsExecutorThread(L)) {
+        gEnvLua.pushnil(L);
+        return 1;
+    }
+    const auto *off = gEnvLua.offsets;
+    uint8_t *extra = reinterpret_cast<uint8_t *>(gEnvLua.getthreaddata(L));
+    if (!extra) {
+        gEnvLua.pushnil(L);
+        return 1;
+    }
+    void **scriptSp = reinterpret_cast<void **>(extra + off->extraScript);
+    if (!scriptSp[0]) {
+        gEnvLua.pushnil(L);
+        return 1;
+    }
+    using FnPushInstance = void (*)(lua_State *, void **);
+    auto pushInst = reinterpret_cast<FnPushInstance>(envAtRva(off->pushInstance));
+    if (pushInst) {
+        pushInst(L, scriptSp);
+        return 1;
+    }
+    gEnvLua.pushnil(L);
+    return 1;
+}
+
+static int l_iscclosure(lua_State *L) {
+    if (gEnvLua.type(L, 1) != OVERRIDE_LUA_TFUNCTION) {
+        return envRaiseError(L, "expected function");
+    }
+    gEnvLua.pushboolean(L, gEnvLua.iscfunction(L, 1) ? 1 : 0);
+    return 1;
+}
+
+static int l_islclosure(lua_State *L) {
+    if (gEnvLua.type(L, 1) != OVERRIDE_LUA_TFUNCTION) {
+        return envRaiseError(L, "expected function");
+    }
+    gEnvLua.pushboolean(L, gEnvLua.isLfunction(L, 1) ? 1 : 0);
+    return 1;
+}
+
+static int l_isexecutorclosure(lua_State *L) {
+    if (gEnvLua.type(L, 1) != OVERRIDE_LUA_TFUNCTION) {
+        gEnvLua.pushboolean(L, 0);
+        return 1;
+    }
+    auto *tv = reinterpret_cast<OverrideTValue *>(gEnvLua.toobject(L, 1));
+    void *cl = tv ? reinterpret_cast<void *>(tv->value) : nullptr;
+    gEnvLua.pushboolean(L, envIsExecutorClosurePtr(cl) ? 1 : 0);
+    return 1;
+}
+
+static int l_isnewcclosure(lua_State *L) {
+    if (gEnvLua.type(L, 1) != OVERRIDE_LUA_TFUNCTION) {
+        gEnvLua.pushboolean(L, 0);
+        return 1;
+    }
+    auto *tv = reinterpret_cast<OverrideTValue *>(gEnvLua.toobject(L, 1));
+    void *cl = tv ? reinterpret_cast<void *>(tv->value) : nullptr;
+    gEnvLua.pushboolean(L, envIsNewCClosurePtr(cl) ? 1 : 0);
+    return 1;
+}
+
+static int l_clonefunction(lua_State *L) {
+    if (gEnvLua.type(L, 1) != OVERRIDE_LUA_TFUNCTION) {
+        return envRaiseError(L, "expected function");
+    }
+    auto *srcTv = reinterpret_cast<OverrideTValue *>(gEnvLua.toobject(L, 1));
+    uint8_t *srcCl = srcTv ? reinterpret_cast<uint8_t *>(srcTv->value) : nullptr;
+    const auto *off = gEnvLua.offsets;
+    if (srcCl && *reinterpret_cast<uint8_t *>(srcCl + off->closureIsC)) {
+        uint8_t nup = *reinterpret_cast<uint8_t *>(srcCl + off->closureNupvalues);
+        void *env = *reinterpret_cast<void **>(srcCl + off->closureEnv);
+        lua_CFunction cf = *reinterpret_cast<lua_CFunction *>(srcCl + off->closureF);
+        lua_Continuation cont = *reinterpret_cast<lua_Continuation *>(srcCl + off->closureCont);
+        const char *dname = *reinterpret_cast<const char **>(srcCl + off->closureDebugname);
+        for (uint8_t i = 0; i < nup; i++) {
+            auto *up = reinterpret_cast<OverrideTValue *>(srcCl + off->closureCUpvals) + i;
+            envPushValueOrNil(L, up);
+        }
+        gEnvLua.pushcclosurek(L, cf, dname, nup, cont);
+        auto *dstTv = reinterpret_cast<OverrideTValue *>(gEnvLua.toobject(L, -1));
+        if (dstTv && dstTv->tt == OVERRIDE_LUA_TFUNCTION) {
+            uint8_t *dstCl = reinterpret_cast<uint8_t *>(dstTv->value);
+            *reinterpret_cast<void **>(dstCl + off->closureEnv) = env;
+            *reinterpret_cast<void **>(dstCl + off->closureDebugname) = reinterpret_cast<void *>(const_cast<char *>(dname));
+            if (envIsExecutorClosurePtr(srcCl)) {
+                envMarkExecutorClosure(dstCl);
+            }
+            int ref = envGetNewCClosureTargetRef(srcCl);
+            if (ref != 0) {
+                envMarkNewCClosurePtr(dstCl, ref);
+            }
+        }
+        return 1;
+    }
+    gEnvLua.clonefunction(L, 1);
+    auto *dstTv = reinterpret_cast<OverrideTValue *>(gEnvLua.toobject(L, -1));
+    if (dstTv && dstTv->tt == OVERRIDE_LUA_TFUNCTION && envIsExecutorClosurePtr(srcCl)) {
+        envMarkExecutorClosure(reinterpret_cast<void *>(dstTv->value));
+    }
+    return 1;
+}
+
+static int l_newcclosure(lua_State *L) {
+    if (gEnvLua.type(L, 1) != OVERRIDE_LUA_TFUNCTION) {
+        return envRaiseError(L, "expected function");
+    }
+    if (gEnvLua.iscfunction(L, 1)) {
+        gEnvLua.pushvalue(L, 1);
+        return 1;
+    }
+    const char *dname = "newcclosure";
+    if (gEnvLua.gettop(L) >= 2 && gEnvLua.type(L, 2) == OVERRIDE_LUA_TSTRING) {
+        dname = gEnvLua.tolstring(L, 2, nullptr);
+    }
+    gEnvLua.pushvalue(L, 1);
+    int targetRef = gEnvLua.ref(L, -1);
+    gEnvLua.settop(L, -2);
+    gEnvLua.pushvalue(L, 1);
+    gEnvLua.pushcclosurek(L, newcclosureEntry, dname, 1, newcclosureCont);
+    auto *tv = reinterpret_cast<OverrideTValue *>(gEnvLua.toobject(L, -1));
+    if (tv && tv->tt == OVERRIDE_LUA_TFUNCTION) {
+        void *cl = reinterpret_cast<void *>(tv->value);
+        envMarkNewCClosurePtr(cl, targetRef);
+        envMarkExecutorClosure(cl);
+    }
+    return 1;
+}
+
+static int l_newlclosure(lua_State *L) {
+    if (gEnvLua.type(L, 1) != OVERRIDE_LUA_TFUNCTION) {
+        return envRaiseError(L, "expected function");
+    }
+    if (gEnvLua.isLfunction(L, 1)) {
+        gEnvLua.pushvalue(L, 1);
+        return 1;
+    }
+    static const char kNewLSrc[] = "local f = ...; return function(...) return f(...) end";
+    if (gEnvLua.compile_and_load(L, kNewLSrc, sizeof(kNewLSrc) - 1, "=newlclosure") != 0) {
+        return envRaiseError(L, "newlclosure compile failed");
+    }
+    gEnvLua.set_proto_caps(L, -1, &OVERRIDE_FULL_CAPS);
+    gEnvLua.pushvalue(L, 1);
+    if (envSafePCall(L, 1, 1, 0) != 0) {
+        const char *err = gEnvLua.tolstring(L, -1, nullptr);
+        return envRaiseError(L, err ? err : "newlclosure failed");
+    }
+    auto *tv = reinterpret_cast<OverrideTValue *>(gEnvLua.toobject(L, -1));
+    if (tv && tv->tt == OVERRIDE_LUA_TFUNCTION) {
+        envMarkExecutorClosure(reinterpret_cast<void *>(tv->value));
+    }
+    return 1;
+}
+
+static int performHookFunction(lua_State *L, int targetIdx, int hookIdx) {
+    if (gEnvLua.type(L, targetIdx) != OVERRIDE_LUA_TFUNCTION || gEnvLua.type(L, hookIdx) != OVERRIDE_LUA_TFUNCTION) {
+        return envRaiseError(L, "hookfunction expects two functions");
+    }
+    const auto *off = gEnvLua.offsets;
+    auto *tTv = reinterpret_cast<OverrideTValue *>(gEnvLua.toobject(L, targetIdx));
+    auto *hTv = reinterpret_cast<OverrideTValue *>(gEnvLua.toobject(L, hookIdx));
+    uint8_t *tCl = reinterpret_cast<uint8_t *>(tTv->value);
+    uint8_t *hCl = reinterpret_cast<uint8_t *>(hTv->value);
+    if (tCl == hCl) {
+        gEnvLua.pushvalue(L, targetIdx);
+        return 1;
+    }
+
+    auto existing = gHookedClosures.find(tCl);
+    int returnOldRef = 0;
+    bool restoringViaOld = (existing != gHookedClosures.end());
+    int hookOrigRefCheck = existing != gHookedClosures.end() ? existing->second.origRef : 0;
+
+    if (restoringViaOld && hookOrigRefCheck != 0) {
+        gEnvLua.getref(L, hookOrigRefCheck);
+        auto *chkTv = reinterpret_cast<OverrideTValue *>(gEnvLua.toobject(L, -1));
+        bool sameAsOrig = (chkTv && reinterpret_cast<void *>(chkTv->value) == hCl);
+        gEnvLua.settop(L, -2);
+        if (sameAsOrig) {
+            SavedClosureSnapshot snap = existing->second;
+            restoreClosureFromSnapshot(L, tCl, snap);
+            gHookedClosures.erase(existing);
+            gEnvLua.getref(L, snap.origRef);
+            gEnvLua.unref(L, snap.origRef);
+            if (snap.hookRef) {
+                gEnvLua.unref(L, snap.hookRef);
+            }
+            if (snap.targetRef) {
+                gEnvLua.unref(L, snap.targetRef);
+            }
+            return 1;
+        }
+    }
+
+    if (existing == gHookedClosures.end()) {
+        SavedClosureSnapshot snap;
+        gEnvLua.pushvalue(L, targetIdx);
+        l_clonefunction(L);
+        snap.origRef = gEnvLua.ref(L, -1);
+        gEnvLua.settop(L, -2);
+        snap.origIsC = *reinterpret_cast<uint8_t *>(tCl + off->closureIsC);
+        snap.origNup = *reinterpret_cast<uint8_t *>(tCl + off->closureNupvalues);
+        snap.origStack = *reinterpret_cast<uint8_t *>(tCl + off->closureStacksize);
+        snap.origEnv = *reinterpret_cast<void **>(tCl + off->closureEnv);
+        if (snap.origIsC) {
+            snap.origDebugname = *reinterpret_cast<void **>(tCl + off->closureDebugname);
+            snap.origCont = *reinterpret_cast<void **>(tCl + off->closureCont);
+            snap.origF = *reinterpret_cast<void **>(tCl + off->closureF);
+        } else {
+            snap.origProto = *reinterpret_cast<void **>(tCl + off->closureP);
+        }
+        gEnvLua.pushvalue(L, targetIdx);
+        snap.targetRef = gEnvLua.ref(L, -1);
+        gEnvLua.settop(L, -2);
+        gHookedClosures[tCl] = snap;
+        returnOldRef = snap.origRef;
+    } else {
+        gEnvLua.pushvalue(L, targetIdx);
+        l_clonefunction(L);
+        returnOldRef = gEnvLua.ref(L, -1);
+        gEnvLua.settop(L, -2);
+        if (existing->second.hookRef) {
+            gEnvLua.unref(L, existing->second.hookRef);
+            existing->second.hookRef = 0;
+        }
+    }
+
+    gEnvLua.pushvalue(L, hookIdx);
+    int hookRef = gEnvLua.ref(L, -1);
+    gEnvLua.settop(L, -2);
+    gHookedClosures[tCl].hookRef = hookRef;
+
+    uint8_t targetIsC = *reinterpret_cast<uint8_t *>(tCl + off->closureIsC);
+    if (targetIsC) {
+        *reinterpret_cast<lua_Continuation *>(tCl + off->closureCont) = passthroughCont;
+        *reinterpret_cast<lua_CFunction *>(tCl + off->closureF) = hookedCClosureEntry;
+    } else {
+        uint8_t tNup = *reinterpret_cast<uint8_t *>(tCl + off->closureNupvalues);
+        uint8_t hIsC = *reinterpret_cast<uint8_t *>(hCl + off->closureIsC);
+        uint8_t hNup = *reinterpret_cast<uint8_t *>(hCl + off->closureNupvalues);
+        if (!hIsC && hNup <= tNup) {
+            *reinterpret_cast<uint8_t *>(tCl + off->closureStacksize) = *reinterpret_cast<uint8_t *>(hCl + off->closureStacksize);
+            *reinterpret_cast<uint8_t *>(tCl + off->closureNupvalues) = hNup;
+            *reinterpret_cast<void **>(tCl + off->closureEnv) = *reinterpret_cast<void **>(hCl + off->closureEnv);
+            *reinterpret_cast<void **>(tCl + off->closureP) = *reinterpret_cast<void **>(hCl + off->closureP);
+            for (uint8_t i = 0; i < hNup; i++) {
+                auto *dUp = reinterpret_cast<OverrideTValue *>(tCl + off->closureLUprefs) + i;
+                auto *sUp = reinterpret_cast<OverrideTValue *>(hCl + off->closureLUprefs) + i;
+                *dUp = *sUp;
+            }
+        } else {
+            uint8_t *shim = reinterpret_cast<uint8_t *>(getHookTrampolineClosure(L));
+            if (!shim) {
+                return envRaiseError(L, "failed to create L-hook trampoline");
+            }
+            gEnvLua.createtable(L, 0, 2);
+            gEnvLua.pushvalue(L, hookIdx);
+            gEnvLua.rawsetfield(L, -2, "_OVERRIDE_HOOK_TARGET");
+            gEnvLua.createtable(L, 0, 1);
+            gEnvLua.getref(L, gRenvRef ? gRenvRef : 0);
+            if (gEnvLua.type(L, -1) != OVERRIDE_LUA_TTABLE) {
+                gEnvLua.settop(L, -2);
+                gEnvLua.pushvalue(L, OVERRIDE_LUA_GLOBALSINDEX);
+            }
+            gEnvLua.setfield(L, -2, "__index");
+            gEnvLua.setmetatable(L, -2);
+            auto *envTv = reinterpret_cast<OverrideTValue *>(gEnvLua.toobject(L, -1));
+            void *envTbl = reinterpret_cast<void *>(envTv->value);
+            *reinterpret_cast<uint8_t *>(tCl + off->closureStacksize) = *reinterpret_cast<uint8_t *>(shim + off->closureStacksize);
+            *reinterpret_cast<uint8_t *>(tCl + off->closureNupvalues) = 0;
+            *reinterpret_cast<void **>(tCl + off->closureEnv) = envTbl;
+            *reinterpret_cast<void **>(tCl + off->closureP) = *reinterpret_cast<void **>(shim + off->closureP);
+            gEnvLua.settop(L, -2);
+        }
+    }
+
+    gEnvLua.getref(L, returnOldRef);
+    return 1;
+}
+
+static int l_hookfunction(lua_State *L) {
+    return performHookFunction(L, 1, 2);
+}
+
+static int l_restorefunction(lua_State *L) {
+    if (gEnvLua.type(L, 1) != OVERRIDE_LUA_TFUNCTION) {
+        return envRaiseError(L, "expected function");
+    }
+    auto *tv = reinterpret_cast<OverrideTValue *>(gEnvLua.toobject(L, 1));
+    void *tCl = tv ? reinterpret_cast<void *>(tv->value) : nullptr;
+    auto it = gHookedClosures.find(tCl);
+    if (it == gHookedClosures.end()) {
+        return 0;
+    }
+    SavedClosureSnapshot snap = it->second;
+    restoreClosureFromSnapshot(L, tCl, snap);
+    gHookedClosures.erase(it);
+    if (snap.origRef) {
+        gEnvLua.unref(L, snap.origRef);
+    }
+    if (snap.hookRef) {
+        gEnvLua.unref(L, snap.hookRef);
+    }
+    if (snap.targetRef) {
+        gEnvLua.unref(L, snap.targetRef);
+    }
+    return 0;
+}
+
+static int l_isfunctionhooked(lua_State *L) {
+    if (gEnvLua.type(L, 1) != OVERRIDE_LUA_TFUNCTION) {
+        gEnvLua.pushboolean(L, 0);
+        return 1;
+    }
+    auto *tv = reinterpret_cast<OverrideTValue *>(gEnvLua.toobject(L, 1));
+    void *tCl = tv ? reinterpret_cast<void *>(tv->value) : nullptr;
+    gEnvLua.pushboolean(L, gHookedClosures.find(tCl) != gHookedClosures.end() ? 1 : 0);
+    return 1;
+}
+
+static int l_hookmetamethod(lua_State *L) {
+    if (gEnvLua.gettop(L) < 3 || gEnvLua.type(L, 2) != OVERRIDE_LUA_TSTRING || gEnvLua.type(L, 3) != OVERRIDE_LUA_TFUNCTION) {
+        return envRaiseError(L, "hookmetamethod expects (object, metamethod, hook)");
+    }
+    if (!gEnvLua.getmetatable(L, 1)) {
+        return envRaiseError(L, "object has no metatable");
+    }
+    const char *mm = gEnvLua.tolstring(L, 2, nullptr);
+    gEnvLua.rawgetfield(L, -1, mm);
+    if (gEnvLua.type(L, -1) != OVERRIDE_LUA_TFUNCTION) {
+        return envRaiseError(L, "metamethod is not a function");
+    }
+    int origIdx = gEnvLua.gettop(L);
+    return performHookFunction(L, origIdx, 3);
+}
+
+static int l_loadstring(lua_State *L) {
+    size_t len = 0;
+    const char *src = gEnvLua.tolstring(L, 1, &len);
+    if (!src) {
+        return envRaiseError(L, "expected string");
+    }
+    const char *chunk = "=loadstring";
+    if (gEnvLua.gettop(L) >= 2 && gEnvLua.type(L, 2) == OVERRIDE_LUA_TSTRING) {
+        chunk = gEnvLua.tolstring(L, 2, nullptr);
+    }
+    if (gEnvLua.compile_and_load(L, src, len, chunk) != 0) {
+        gEnvLua.pushnil(L);
+        gEnvLua.insert(L, -2);
+        return 2;
+    }
+    gEnvLua.set_proto_caps(L, -1, &OVERRIDE_FULL_CAPS);
+    auto *tv = reinterpret_cast<OverrideTValue *>(gEnvLua.toobject(L, -1));
+    if (tv && tv->tt == OVERRIDE_LUA_TFUNCTION) {
+        envMarkExecutorClosure(reinterpret_cast<void *>(tv->value));
+    }
+    return 1;
+}
+
+static int l_getgenv(lua_State *L) {
+    gEnvLua.getref(L, gGenvRef);
+    return 1;
+}
+
+static int l_getrenv(lua_State *L) {
+    gEnvLua.getref(L, gRenvRef);
+    return 1;
+}
+
+static int l_getreg(lua_State *L) {
+    gEnvLua.pushvalue(L, OVERRIDE_LUA_REGISTRYINDEX);
+    return 1;
+}
+
+struct GcCollectCtx {
+    lua_State *L;
+    bool includeTables;
+    int tableIdx;
+    int count;
+};
+
+static bool gcCollectVisitor(void *context, void *page, void *gco) {
+    (void)page;
+    auto *ctx = reinterpret_cast<GcCollectCtx *>(context);
+    const auto *off = gEnvLua.offsets;
+    uint8_t *obj = reinterpret_cast<uint8_t *>(gco);
+    uint8_t tt = obj[1];
+    if (tt == OVERRIDE_LUA_TFUNCTION || (ctx->includeTables && tt == OVERRIDE_LUA_TTABLE)) {
+        gEnvLua.pushnil(ctx->L);
+        auto *tv = reinterpret_cast<OverrideTValue *>(gEnvLua.toobject(ctx->L, -1));
+        tv->value = reinterpret_cast<uint64_t>(obj);
+        tv->extra = 0;
+        tv->tt = static_cast<int32_t>(tt);
+        (void)off;
+        gEnvLua.rawseti(ctx->L, ctx->tableIdx, ++ctx->count);
+    }
+    return false;
+}
+
+static int l_getgc(lua_State *L) {
+    bool includeTables = gEnvLua.gettop(L) >= 1 && gEnvLua.toboolean(L, 1) != 0;
+    gEnvLua.createtable(L, 256, 0);
+    int tblIdx = gEnvLua.gettop(L);
+    GcCollectCtx ctx{L, includeTables, tblIdx, 0};
+    if (gEnvLua.visitgco) {
+        gEnvLua.visitgco(L, &ctx, gcCollectVisitor);
+    }
+    return 1;
+}
+
+static bool tableMatchesPairs(lua_State *L, int candIdx, int pairsTblIdx) {
+    gEnvLua.pushnil(L);
+    while (gEnvLua.next(L, pairsTblIdx) != 0) {
+        gEnvLua.pushvalue(L, -2);
+        gEnvLua.rawget(L, candIdx);
+        OverrideTValue *got = reinterpret_cast<OverrideTValue *>(gEnvLua.toobject(L, -1));
+        OverrideTValue *want = reinterpret_cast<OverrideTValue *>(gEnvLua.toobject(L, -2));
+        bool eq = (got && want && got->tt == want->tt && got->value == want->value);
+        if (eq && got->tt == OVERRIDE_LUA_TSTRING) {
+            size_t l1 = 0, l2 = 0;
+            const char *s1 = gEnvLua.tolstring(L, -1, &l1);
+            const char *s2 = gEnvLua.tolstring(L, -2, &l2);
+            eq = (l1 == l2 && memcmp(s1, s2, l1) == 0);
+        }
+        gEnvLua.settop(L, -3);
+        if (!eq) {
+            gEnvLua.settop(L, -2);
+            return false;
+        }
+    }
+    return true;
+}
+
+static bool tableMatchesKeys(lua_State *L, int candIdx, int keysTblIdx) {
+    gEnvLua.pushnil(L);
+    while (gEnvLua.next(L, keysTblIdx) != 0) {
+        gEnvLua.pushvalue(L, -1);
+        gEnvLua.rawget(L, candIdx);
+        bool present = gEnvLua.type(L, -1) != OVERRIDE_LUA_TNIL;
+        gEnvLua.settop(L, -3);
+        if (!present) {
+            gEnvLua.settop(L, -2);
+            return false;
+        }
+    }
+    return true;
+}
+
+static int l_filtergc(lua_State *L) {
+    if (gEnvLua.gettop(L) < 2 || gEnvLua.type(L, 1) != OVERRIDE_LUA_TSTRING || gEnvLua.type(L, 2) != OVERRIDE_LUA_TTABLE) {
+        return envRaiseError(L, "filtergc expects (filterType, options, returnOne?)");
+    }
+    const char *kind = gEnvLua.tolstring(L, 1, nullptr);
+    bool wantTable = (strcmp(kind, "table") == 0);
+    bool wantFunc = (strcmp(kind, "function") == 0);
+    bool returnOne = gEnvLua.gettop(L) >= 3 && gEnvLua.toboolean(L, 3) != 0;
+
+    gEnvLua.createtable(L, 256, 0);
+    int gcTbl = gEnvLua.gettop(L);
+    GcCollectCtx ctx{L, wantTable, gcTbl, 0};
+    gEnvLua.visitgco(L, &ctx, gcCollectVisitor);
+
+    gEnvLua.createtable(L, 16, 0);
+    int outTbl = gEnvLua.gettop(L);
+    int outCount = 0;
+
+    gEnvLua.getfield(L, 2, "KeyValuePairs");
+    int kvpIdx = gEnvLua.type(L, -1) == OVERRIDE_LUA_TTABLE ? gEnvLua.gettop(L) : 0;
+    gEnvLua.getfield(L, 2, "Keys");
+    int keysIdx = gEnvLua.type(L, -1) == OVERRIDE_LUA_TTABLE ? gEnvLua.gettop(L) : 0;
+    gEnvLua.getfield(L, 2, "Values");
+    int valsIdx = gEnvLua.type(L, -1) == OVERRIDE_LUA_TTABLE ? gEnvLua.gettop(L) : 0;
+    gEnvLua.getfield(L, 2, "Metatable");
+    int mtIdx = gEnvLua.type(L, -1) == OVERRIDE_LUA_TTABLE ? gEnvLua.gettop(L) : 0;
+    gEnvLua.getfield(L, 2, "Name");
+    const char *wantName = gEnvLua.type(L, -1) == OVERRIDE_LUA_TSTRING ? gEnvLua.tolstring(L, -1, nullptr) : nullptr;
+    gEnvLua.getfield(L, 2, "IgnoreExecutor");
+    bool ignoreExec = gEnvLua.type(L, -1) != OVERRIDE_LUA_TNIL ? gEnvLua.toboolean(L, -1) != 0 : true;
+    gEnvLua.getfield(L, 2, "Constants");
+    int constsIdx = gEnvLua.type(L, -1) == OVERRIDE_LUA_TTABLE ? gEnvLua.gettop(L) : 0;
+
+    const auto *off = gEnvLua.offsets;
+    for (int i = 1; i <= ctx.count; i++) {
+        gEnvLua.rawgeti(L, gcTbl, i);
+        int candIdx = gEnvLua.gettop(L);
+        int ctype = gEnvLua.type(L, candIdx);
+        bool matched = false;
+        if (wantTable && ctype == OVERRIDE_LUA_TTABLE) {
+            matched = true;
+            if (kvpIdx && !tableMatchesPairs(L, candIdx, kvpIdx)) {
+                matched = false;
+            }
+            if (matched && keysIdx && !tableMatchesKeys(L, candIdx, keysIdx)) {
+                matched = false;
+            }
+            if (matched && valsIdx) {
+                gEnvLua.pushnil(L);
+                while (gEnvLua.next(L, valsIdx) != 0) {
+                    bool foundVal = false;
+                    OverrideTValue *want = reinterpret_cast<OverrideTValue *>(gEnvLua.toobject(L, -1));
+                    gEnvLua.pushnil(L);
+                    while (gEnvLua.next(L, candIdx) != 0) {
+                        OverrideTValue *got = reinterpret_cast<OverrideTValue *>(gEnvLua.toobject(L, -1));
+                        if (got && want && got->tt == want->tt && got->value == want->value) {
+                            foundVal = true;
+                            gEnvLua.settop(L, -3);
+                            break;
+                        }
+                        gEnvLua.settop(L, -2);
+                    }
+                    gEnvLua.settop(L, -2);
+                    if (!foundVal) {
+                        matched = false;
+                        gEnvLua.settop(L, -2);
+                        break;
+                    }
+                }
+            }
+            if (matched && mtIdx) {
+                if (gEnvLua.getmetatable(L, candIdx)) {
+                    auto *mtGot = reinterpret_cast<OverrideTValue *>(gEnvLua.toobject(L, -1));
+                    auto *mtWant = reinterpret_cast<OverrideTValue *>(gEnvLua.toobject(L, mtIdx));
+                    matched = (mtGot && mtWant && mtGot->value == mtWant->value);
+                    gEnvLua.settop(L, -2);
+                } else {
+                    matched = false;
+                }
+            }
+        } else if (wantFunc && ctype == OVERRIDE_LUA_TFUNCTION) {
+            auto *tv = reinterpret_cast<OverrideTValue *>(gEnvLua.toobject(L, candIdx));
+            uint8_t *cl = tv ? reinterpret_cast<uint8_t *>(tv->value) : nullptr;
+            if (cl) {
+                bool isC = *reinterpret_cast<uint8_t *>(cl + off->closureIsC) != 0;
+                if (!ignoreExec || !envIsExecutorClosurePtr(cl)) {
+                    matched = true;
+                    if (wantName) {
+                        const char *nm = nullptr;
+                        if (isC) {
+                            nm = *reinterpret_cast<const char **>(cl + off->closureDebugname);
+                        } else {
+                            uint8_t *p = *reinterpret_cast<uint8_t **>(cl + off->closureP);
+                            uint8_t *dn = p ? *reinterpret_cast<uint8_t **>(p + off->protoDebugname) : nullptr;
+                            if (dn) {
+                                nm = reinterpret_cast<const char *>(dn + off->tstringData);
+                            }
+                        }
+                        matched = (nm && strcmp(nm, wantName) == 0);
+                    }
+                    if (matched && constsIdx && !isC) {
+                        uint8_t *p = *reinterpret_cast<uint8_t **>(cl + off->closureP);
+                        int32_t sizek = p ? *reinterpret_cast<int32_t *>(p + off->protoSizeK) : 0;
+                        auto *k = p ? *reinterpret_cast<OverrideTValue **>(p + off->protoK) : nullptr;
+                        gEnvLua.pushnil(L);
+                        while (gEnvLua.next(L, constsIdx) != 0) {
+                            bool foundC = false;
+                            OverrideTValue *want = reinterpret_cast<OverrideTValue *>(gEnvLua.toobject(L, -1));
+                            for (int32_t ci = 0; ci < sizek && k; ci++) {
+                                if (k[ci].tt == want->tt && k[ci].value == want->value) {
+                                    foundC = true;
+                                    break;
+                                }
+                            }
+                            gEnvLua.settop(L, -2);
+                            if (!foundC) {
+                                matched = false;
+                                gEnvLua.settop(L, -2);
+                                break;
+                            }
+                        }
+                    } else if (matched && constsIdx && isC) {
+                        matched = false;
+                    }
+                }
+            }
+        }
+        if (matched) {
+            if (returnOne) {
+                gEnvLua.pushvalue(L, candIdx);
+                return 1;
+            }
+            gEnvLua.pushvalue(L, candIdx);
+            gEnvLua.rawseti(L, outTbl, ++outCount);
+        }
+        gEnvLua.settop(L, -2);
+    }
+
+    if (returnOne) {
+        gEnvLua.pushnil(L);
+        return 1;
+    }
+    gEnvLua.pushvalue(L, outTbl);
+    return 1;
+}
+
+static int l_getrawmetatable(lua_State *L) {
+    if (!gEnvLua.getmetatable(L, 1)) {
+        gEnvLua.pushnil(L);
+    }
+    return 1;
+}
+
+static int l_setrawmetatable(lua_State *L) {
+    if (gEnvLua.gettop(L) < 2) {
+        return envRaiseError(L, "expected two arguments");
+    }
+    int wasRo = 0;
+    if (gEnvLua.type(L, 1) == OVERRIDE_LUA_TTABLE) {
+        wasRo = gEnvLua.getreadonly(L, 1);
+        if (wasRo) {
+            gEnvLua.setreadonly(L, 1, 0);
+        }
+    }
+    gEnvLua.settop(L, 2);
+    gEnvLua.setmetatable(L, 1);
+    if (wasRo) {
+        gEnvLua.setreadonly(L, 1, 1);
+    }
+    gEnvLua.pushvalue(L, 1);
+    return 1;
+}
+
+static int l_isreadonly(lua_State *L) {
+    if (gEnvLua.type(L, 1) != OVERRIDE_LUA_TTABLE) {
+        return envRaiseError(L, "expected table");
+    }
+    gEnvLua.pushboolean(L, gEnvLua.getreadonly(L, 1) ? 1 : 0);
+    return 1;
+}
+
+static int l_setreadonly(lua_State *L) {
+    if (gEnvLua.type(L, 1) != OVERRIDE_LUA_TTABLE) {
+        return envRaiseError(L, "expected table");
+    }
+    int ro = gEnvLua.toboolean(L, 2) ? 1 : 0;
+    gEnvLua.setreadonly(L, 1, ro);
+    return 0;
+}
+
+static int l_makereadonly(lua_State *L) {
+    if (gEnvLua.type(L, 1) != OVERRIDE_LUA_TTABLE) {
+        return envRaiseError(L, "expected table");
+    }
+    gEnvLua.setreadonly(L, 1, 1);
+    gEnvLua.pushvalue(L, 1);
+    return 1;
+}
+
+static int l_makewritable(lua_State *L) {
+    if (gEnvLua.type(L, 1) != OVERRIDE_LUA_TTABLE) {
+        return envRaiseError(L, "expected table");
+    }
+    gEnvLua.setreadonly(L, 1, 0);
+    gEnvLua.pushvalue(L, 1);
+    return 1;
+}
+
+static int l_getnamecallmethod(lua_State *L) {
+    const auto *off = gEnvLua.offsets;
+    uint8_t *ts = *reinterpret_cast<uint8_t **>(reinterpret_cast<uint8_t *>(L) + off->luaStateNamecall);
+    if (!ts) {
+        gEnvLua.pushnil(L);
+        return 1;
+    }
+    uint32_t slen = *reinterpret_cast<uint32_t *>(ts + 0x14);
+    const char *s = reinterpret_cast<const char *>(ts + off->tstringData);
+    gEnvLua.pushlstring(L, s, slen);
+    return 1;
+}
+
+static int l_setnamecallmethod(lua_State *L) {
+    size_t len = 0;
+    const char *s = gEnvLua.tolstring(L, 1, &len);
+    if (!s) {
+        return envRaiseError(L, "expected string");
+    }
+    const auto *off = gEnvLua.offsets;
+    void *ts = gEnvLua.newLstr(L, s, len);
+    *reinterpret_cast<void **>(reinterpret_cast<uint8_t *>(L) + off->luaStateNamecall) = ts;
+    return 0;
+}
+
+static int l_getthreadidentity(lua_State *L) {
+    uint32_t id = gEnvLua.get_identity ? gEnvLua.get_identity(L) : 8;
+    gEnvLua.pushinteger(L, static_cast<int>(id));
+    return 1;
+}
+
+static int l_setthreadidentity(lua_State *L) {
+    int isnum = 0;
+    int newId = gEnvLua.tointegerx(L, 1, &isnum);
+    if (!isnum) {
+        return envRaiseError(L, "expected number");
+    }
+    bool wasExec = envIsExecutorThread(L);
+    if (gEnvLua.set_identity) {
+        gEnvLua.set_identity(L, static_cast<uint32_t>(newId));
+    }
+    if (wasExec) {
+        envMarkExecutorThread(L);
+    }
+    return 0;
+}
+
+static int l_identifyexecutor(lua_State *L) {
+    gEnvLua.pushstring(L, "Override");
+    gEnvLua.pushstring(L, "1.0.0");
+    return 2;
+}
+
+static int l_gethwid(lua_State *L) {
+    NSString *hwid = envPersistentHWID();
+    const char *cstr = hwid.UTF8String ?: "OVERRIDE-HWID";
+    gEnvLua.pushstring(L, cstr);
+    return 1;
+}
+
+static int l_getfunctionhash(lua_State *L) {
+    if (gEnvLua.type(L, 1) != OVERRIDE_LUA_TFUNCTION || gEnvLua.iscfunction(L, 1)) {
+        return envRaiseError(L, "getfunctionhash requires a Lua function");
+    }
+    const auto *off = gEnvLua.offsets;
+    auto *tv = reinterpret_cast<OverrideTValue *>(gEnvLua.toobject(L, 1));
+    uint8_t *cl = tv ? reinterpret_cast<uint8_t *>(tv->value) : nullptr;
+    uint8_t *proto = cl ? *reinterpret_cast<uint8_t **>(cl + off->closureP) : nullptr;
+    if (!proto) {
+        return envRaiseError(L, "missing function prototype");
+    }
+    CC_SHA512_CTX ctx;
+    CC_SHA384_Init(&ctx);
+    hashProtoRecursive(&ctx, proto);
+    uint8_t digest[CC_SHA384_DIGEST_LENGTH];
+    CC_SHA384_Final(digest, &ctx);
+    std::string hex = envHashSHA384Hex(digest, sizeof(digest));
+    gEnvLua.pushlstring(L, hex.data(), hex.size());
+    return 1;
+}
+
+static uint8_t *resolveLuaProtoArg(lua_State *L, int idx) {
+    const auto *off = gEnvLua.offsets;
+    uint8_t *cl = reinterpret_cast<uint8_t *>(resolveClosureOrLevel(L, idx));
+    if (!cl || *reinterpret_cast<uint8_t *>(cl + off->closureIsC)) {
+        return nullptr;
+    }
+    return *reinterpret_cast<uint8_t **>(cl + off->closureP);
+}
+
+static int l_debug_getconstant(lua_State *L) {
+    uint8_t *p = resolveLuaProtoArg(L, 1);
+    if (!p) {
+        return envRaiseError(L, "expected Lua function");
+    }
+    int isnum = 0;
+    int idx = gEnvLua.tointegerx(L, 2, &isnum);
+    const auto *off = gEnvLua.offsets;
+    int32_t sizek = *reinterpret_cast<int32_t *>(p + off->protoSizeK);
+    if (!isnum || idx < 1 || idx > sizek) {
+        return envRaiseError(L, "constant index out of range");
+    }
+    auto *k = *reinterpret_cast<OverrideTValue **>(p + off->protoK);
+    envPushValueOrNil(L, &k[idx - 1]);
+    return 1;
+}
+
+static int l_debug_getconstants(lua_State *L) {
+    uint8_t *p = resolveLuaProtoArg(L, 1);
+    if (!p) {
+        return envRaiseError(L, "expected Lua function");
+    }
+    const auto *off = gEnvLua.offsets;
+    int32_t sizek = *reinterpret_cast<int32_t *>(p + off->protoSizeK);
+    auto *k = *reinterpret_cast<OverrideTValue **>(p + off->protoK);
+    gEnvLua.createtable(L, sizek, 0);
+    int tblIdx = gEnvLua.gettop(L);
+    for (int32_t i = 0; i < sizek; i++) {
+        envPushValueOrNil(L, &k[i]);
+        gEnvLua.rawseti(L, tblIdx, i + 1);
+    }
+    return 1;
+}
+
+static int l_debug_setconstant(lua_State *L) {
+    if (gEnvLua.gettop(L) < 3) {
+        return envRaiseError(L, "expected 3 arguments");
+    }
+    uint8_t *p = resolveLuaProtoArg(L, 1);
+    if (!p) {
+        return envRaiseError(L, "expected Lua function");
+    }
+    int isnum = 0;
+    int idx = gEnvLua.tointegerx(L, 2, &isnum);
+    const auto *off = gEnvLua.offsets;
+    int32_t sizek = *reinterpret_cast<int32_t *>(p + off->protoSizeK);
+    if (!isnum || idx < 1 || idx > sizek) {
+        return envRaiseError(L, "constant index out of range");
+    }
+    auto *k = *reinterpret_cast<OverrideTValue **>(p + off->protoK);
+    auto *valTv = reinterpret_cast<OverrideTValue *>(gEnvLua.toobject(L, 3));
+    if (valTv) {
+        k[idx - 1] = *valTv;
+    }
+    return 0;
+}
+
+struct ActiveProtoCtx {
+    lua_State *L;
+    void *targetProto;
+    int tableIdx;
+    int count;
+    const OverrideOffsets::VersionOffsets *off;
+};
+
+static bool activeProtoVisitor(void *context, void *page, void *gco) {
+    (void)page;
+    auto *ctx = reinterpret_cast<ActiveProtoCtx *>(context);
+    uint8_t *obj = reinterpret_cast<uint8_t *>(gco);
+    if (obj[1] == OVERRIDE_LUA_TFUNCTION && obj[ctx->off->closureIsC] == 0) {
+        void *p = *reinterpret_cast<void **>(obj + ctx->off->closureP);
+        if (p == ctx->targetProto) {
+            gEnvLua.pushnil(ctx->L);
+            auto *tv = reinterpret_cast<OverrideTValue *>(gEnvLua.toobject(ctx->L, -1));
+            tv->value = reinterpret_cast<uint64_t>(obj);
+            tv->extra = 0;
+            tv->tt = OVERRIDE_LUA_TFUNCTION;
+            gEnvLua.rawseti(ctx->L, ctx->tableIdx, ++ctx->count);
+        }
+    }
+    return false;
+}
+
+static void pushInactiveProtoClosure(lua_State *L, uint8_t *outerCl, uint8_t *subProto) {
+    const auto *off = gEnvLua.offsets;
+    uint8_t nups = *reinterpret_cast<uint8_t *>(subProto + off->protoNups);
+    void *env = *reinterpret_cast<void **>(outerCl + off->closureEnv);
+    uint8_t *newCl = reinterpret_cast<uint8_t *>(gEnvLua.newLclosure(L, nups, env, subProto));
+    for (uint8_t i = 0; i < nups; i++) {
+        auto *up = reinterpret_cast<OverrideTValue *>(newCl + off->closureLUprefs) + i;
+        up->value = 0;
+        up->extra = 0;
+        up->tt = OVERRIDE_LUA_TNIL;
+    }
+    gEnvLua.pushnil(L);
+    auto *tv = reinterpret_cast<OverrideTValue *>(gEnvLua.toobject(L, -1));
+    tv->value = reinterpret_cast<uint64_t>(newCl);
+    tv->extra = 0;
+    tv->tt = OVERRIDE_LUA_TFUNCTION;
+    if (envIsExecutorClosurePtr(outerCl)) {
+        envMarkExecutorClosure(newCl);
+    }
+}
+
+static int l_debug_getproto(lua_State *L) {
+    uint8_t *outerCl = reinterpret_cast<uint8_t *>(resolveClosureOrLevel(L, 1));
+    const auto *off = gEnvLua.offsets;
+    if (!outerCl || *reinterpret_cast<uint8_t *>(outerCl + off->closureIsC)) {
+        return envRaiseError(L, "expected Lua function");
+    }
+    uint8_t *p = *reinterpret_cast<uint8_t **>(outerCl + off->closureP);
+    int isnum = 0;
+    int idx = gEnvLua.tointegerx(L, 2, &isnum);
+    int32_t sizep = p ? *reinterpret_cast<int32_t *>(p + off->protoSizeP) : 0;
+    if (!isnum || idx < 1 || idx > sizep) {
+        return envRaiseError(L, "proto index out of range");
+    }
+    uint8_t **subs = *reinterpret_cast<uint8_t ***>(p + off->protoP);
+    uint8_t *subP = subs[idx - 1];
+    bool activated = gEnvLua.gettop(L) >= 3 && gEnvLua.toboolean(L, 3) != 0;
+    if (activated) {
+        gEnvLua.createtable(L, 4, 0);
+        int tblIdx = gEnvLua.gettop(L);
+        ActiveProtoCtx ctx{L, subP, tblIdx, 0, off};
+        gEnvLua.visitgco(L, &ctx, activeProtoVisitor);
+        return 1;
+    }
+    pushInactiveProtoClosure(L, outerCl, subP);
+    return 1;
+}
+
+static int l_debug_getprotos(lua_State *L) {
+    uint8_t *outerCl = reinterpret_cast<uint8_t *>(resolveClosureOrLevel(L, 1));
+    const auto *off = gEnvLua.offsets;
+    if (!outerCl || *reinterpret_cast<uint8_t *>(outerCl + off->closureIsC)) {
+        return envRaiseError(L, "expected Lua function");
+    }
+    uint8_t *p = *reinterpret_cast<uint8_t **>(outerCl + off->closureP);
+    int32_t sizep = p ? *reinterpret_cast<int32_t *>(p + off->protoSizeP) : 0;
+    uint8_t **subs = p ? *reinterpret_cast<uint8_t ***>(p + off->protoP) : nullptr;
+    gEnvLua.createtable(L, sizep, 0);
+    int tblIdx = gEnvLua.gettop(L);
+    for (int32_t i = 0; i < sizep && subs; i++) {
+        pushInactiveProtoClosure(L, outerCl, subs[i]);
+        gEnvLua.rawseti(L, tblIdx, i + 1);
+    }
+    return 1;
+}
+
+static int l_debug_getupvalue(lua_State *L) {
+    void *cl = resolveClosureOrLevel(L, 1);
+    if (!cl) {
+        return envRaiseError(L, "expected function or valid level");
+    }
+    int isnum = 0;
+    int idx = gEnvLua.tointegerx(L, 2, &isnum);
+    if (!isnum || idx < 1) {
+        gEnvLua.pushnil(L);
+        return 1;
+    }
+    gEnvLua.pushnil(L);
+    auto *fnTv = reinterpret_cast<OverrideTValue *>(gEnvLua.toobject(L, -1));
+    fnTv->value = reinterpret_cast<uint64_t>(cl);
+    fnTv->tt = OVERRIDE_LUA_TFUNCTION;
+    const char *nm = gEnvLua.getupvalue(L, -1, idx);
+    if (!nm) {
+        gEnvLua.settop(L, -2);
+        gEnvLua.pushnil(L);
+        return 1;
+    }
+    gEnvLua.remove(L, -2);
+    return 1;
+}
+
+static int l_debug_getupvalues(lua_State *L) {
+    void *cl = resolveClosureOrLevel(L, 1);
+    if (!cl) {
+        return envRaiseError(L, "expected function or valid level");
+    }
+    const auto *off = gEnvLua.offsets;
+    uint8_t *clBytes = reinterpret_cast<uint8_t *>(cl);
+    int nup = *reinterpret_cast<uint8_t *>(clBytes + off->closureNupvalues);
+    if (*reinterpret_cast<uint8_t *>(clBytes + off->closureIsC) == 0) {
+        uint8_t *p = *reinterpret_cast<uint8_t **>(clBytes + off->closureP);
+        if (p) {
+            nup = *reinterpret_cast<uint8_t *>(p + off->protoNups);
+        }
+    }
+    gEnvLua.createtable(L, nup, 0);
+    int tblIdx = gEnvLua.gettop(L);
+    gEnvLua.pushnil(L);
+    auto *fnTv = reinterpret_cast<OverrideTValue *>(gEnvLua.toobject(L, -1));
+    fnTv->value = reinterpret_cast<uint64_t>(cl);
+    fnTv->tt = OVERRIDE_LUA_TFUNCTION;
+    int fnIdx = gEnvLua.gettop(L);
+    for (int i = 1; i <= nup; i++) {
+        if (gEnvLua.getupvalue(L, fnIdx, i)) {
+            gEnvLua.rawseti(L, tblIdx, i);
+        }
+    }
+    gEnvLua.settop(L, tblIdx);
+    return 1;
+}
+
+static int l_debug_setupvalue(lua_State *L) {
+    if (gEnvLua.gettop(L) < 3) {
+        return envRaiseError(L, "expected 3 arguments");
+    }
+    void *cl = resolveClosureOrLevel(L, 1);
+    if (!cl) {
+        return envRaiseError(L, "expected function or valid level");
+    }
+    int isnum = 0;
+    int idx = gEnvLua.tointegerx(L, 2, &isnum);
+    if (!isnum || idx < 1) {
+        return 0;
+    }
+    gEnvLua.pushnil(L);
+    auto *fnTv = reinterpret_cast<OverrideTValue *>(gEnvLua.toobject(L, -1));
+    fnTv->value = reinterpret_cast<uint64_t>(cl);
+    fnTv->tt = OVERRIDE_LUA_TFUNCTION;
+    int fnIdx = gEnvLua.gettop(L);
+    gEnvLua.pushvalue(L, 3);
+    gEnvLua.setupvalue(L, fnIdx, idx);
+    gEnvLua.settop(L, fnIdx - 1);
+    return 0;
+}
+
+static void getStackRangeAtLevel(lua_State *L, int level, OverrideTValue **outBase, int *outCount) {
+    const auto *off = gEnvLua.offsets;
+    uint8_t *targetCi = resolveCallInfoAtLevel(L, level);
+    if (!targetCi) {
+        *outBase = nullptr;
+        *outCount = 0;
+        return;
+    }
+    auto *frameBase = *reinterpret_cast<OverrideTValue **>(targetCi);
+    uint8_t *curCi = *reinterpret_cast<uint8_t **>(reinterpret_cast<uint8_t *>(L) + off->luaStateCi);
+    OverrideTValue *frameLimit = nullptr;
+    if (targetCi == curCi) {
+        frameLimit = *reinterpret_cast<OverrideTValue **>(reinterpret_cast<uint8_t *>(L) + off->luaStateTop);
+    } else {
+        uint8_t *nextCi = targetCi + off->callInfoStride;
+        frameLimit = *reinterpret_cast<OverrideTValue **>(nextCi + off->callInfoFunc);
+    }
+    if (!frameBase || !frameLimit || frameLimit < frameBase) {
+        *outBase = nullptr;
+        *outCount = 0;
+        return;
+    }
+    *outBase = frameBase;
+    *outCount = static_cast<int>(frameLimit - frameBase);
+}
+
+static int l_debug_getstack(lua_State *L) {
+    int isnum = 0;
+    int level = gEnvLua.tointegerx(L, 1, &isnum);
+    if (!isnum || level < 0) {
+        return envRaiseError(L, "invalid stack level");
+    }
+    OverrideTValue *base = nullptr;
+    int count = 0;
+    getStackRangeAtLevel(L, level, &base, &count);
+    if (!base) {
+        return envRaiseError(L, "stack level out of range");
+    }
+    if (gEnvLua.gettop(L) >= 2 && gEnvLua.type(L, 2) == OVERRIDE_LUA_TNUMBER) {
+        int slot = gEnvLua.tointegerx(L, 2, &isnum);
+        if (!isnum || slot < 1 || slot > count) {
+            gEnvLua.pushnil(L);
+            return 1;
+        }
+        envPushValueOrNil(L, &base[slot - 1]);
+        return 1;
+    }
+    gEnvLua.createtable(L, count, 0);
+    int tblIdx = gEnvLua.gettop(L);
+    for (int i = 0; i < count; i++) {
+        envPushValueOrNil(L, &base[i]);
+        gEnvLua.rawseti(L, tblIdx, i + 1);
+    }
+    return 1;
+}
+
+static int l_debug_setstack(lua_State *L) {
+    if (gEnvLua.gettop(L) < 3) {
+        return envRaiseError(L, "expected 3 arguments");
+    }
+    int isnum = 0;
+    int level = gEnvLua.tointegerx(L, 1, &isnum);
+    int slot = gEnvLua.tointegerx(L, 2, &isnum);
+    OverrideTValue *base = nullptr;
+    int count = 0;
+    getStackRangeAtLevel(L, level, &base, &count);
+    if (!base || slot < 1 || slot > count) {
+        return envRaiseError(L, "stack slot out of range");
+    }
+    auto *val = reinterpret_cast<OverrideTValue *>(gEnvLua.toobject(L, 3));
+    if (val) {
+        base[slot - 1] = *val;
+    }
+    return 0;
+}
+
+static int l_debug_isvalidlevel(lua_State *L) {
+    int isnum = 0;
+    int level = gEnvLua.tointegerx(L, 1, &isnum);
+    bool valid = isnum && resolveCallInfoAtLevel(L, level) != nullptr;
+    gEnvLua.pushboolean(L, valid ? 1 : 0);
+    return 1;
+}
+
+static void pushDebugInfoForClosure(lua_State *L, void *cl) {
+    const auto *off = gEnvLua.offsets;
+    uint8_t *clBytes = reinterpret_cast<uint8_t *>(cl);
+    bool isC = *reinterpret_cast<uint8_t *>(clBytes + off->closureIsC) != 0;
+    auto ovIt = gDebugOverrides.find(cl);
+
+    gEnvLua.createtable(L, 0, 10);
+    int tbl = gEnvLua.gettop(L);
+
+    gEnvLua.pushnil(L);
+    auto *fnTv = reinterpret_cast<OverrideTValue *>(gEnvLua.toobject(L, -1));
+    fnTv->value = reinterpret_cast<uint64_t>(cl);
+    fnTv->tt = OVERRIDE_LUA_TFUNCTION;
+    gEnvLua.setfield(L, tbl, "func");
+
+    gEnvLua.pushstring(L, isC ? "C" : "Lua");
+    gEnvLua.setfield(L, tbl, "what");
+
+    int nups = *reinterpret_cast<uint8_t *>(clBytes + off->closureNupvalues);
+    if (!isC) {
+        uint8_t *p = *reinterpret_cast<uint8_t **>(clBytes + off->closureP);
+        if (p) {
+            nups = *reinterpret_cast<uint8_t *>(p + off->protoNups);
+        }
+    }
+    gEnvLua.pushinteger(L, nups);
+    gEnvLua.setfield(L, tbl, "nups");
+
+    const char *src = isC ? "=[C]" : "";
+    const char *name = "";
+    int line = isC ? -1 : 0;
+    int nparams = 0;
+    int isvararg = isC ? 1 : 0;
+
+    if (isC) {
+        const char *dn = *reinterpret_cast<const char **>(clBytes + off->closureDebugname);
+        if (dn) {
+            name = dn;
+        }
+    } else {
+        uint8_t *p = *reinterpret_cast<uint8_t **>(clBytes + off->closureP);
+        if (p) {
+            uint8_t *sTs = *reinterpret_cast<uint8_t **>(p + off->protoSource);
+            if (sTs) {
+                src = reinterpret_cast<const char *>(sTs + off->tstringData);
+            }
+            uint8_t *nTs = *reinterpret_cast<uint8_t **>(p + off->protoDebugname);
+            if (nTs) {
+                name = reinterpret_cast<const char *>(nTs + off->tstringData);
+            }
+            line = *reinterpret_cast<int32_t *>(p + off->protoLinedefined);
+            nparams = *reinterpret_cast<uint8_t *>(p + off->protoNumparams);
+            isvararg = *reinterpret_cast<uint8_t *>(p + off->protoIsVararg);
+        }
+    }
+
+    if (ovIt != gDebugOverrides.end()) {
+        if (ovIt->second.hasName) {
+            name = ovIt->second.name.c_str();
+        }
+        if (ovIt->second.hasLine) {
+            line = ovIt->second.line;
+        }
+        if (ovIt->second.hasSource) {
+            src = ovIt->second.source.c_str();
+        }
+    }
+
+    gEnvLua.pushstring(L, name);
+    gEnvLua.setfield(L, tbl, "name");
+    gEnvLua.pushstring(L, src);
+    gEnvLua.setfield(L, tbl, "source");
+    const char *shortSrc = (src[0] == '@' || src[0] == '=') ? (src + 1) : src;
+    gEnvLua.pushstring(L, shortSrc);
+    gEnvLua.setfield(L, tbl, "short_src");
+    gEnvLua.pushinteger(L, line);
+    gEnvLua.setfield(L, tbl, "currentline");
+    gEnvLua.pushinteger(L, nparams);
+    gEnvLua.setfield(L, tbl, "numparams");
+    gEnvLua.pushboolean(L, isvararg ? 1 : 0);
+    gEnvLua.setfield(L, tbl, "is_vararg");
+}
+
+static int l_debug_getinfo(lua_State *L) {
+    void *cl = resolveClosureOrLevel(L, 1);
+    if (!cl) {
+        return envRaiseError(L, "expected function or valid stack level");
+    }
+    pushDebugInfoForClosure(L, cl);
+    return 1;
+}
+
+static int l_debug_getcallstack(lua_State *L) {
+    lua_State *target = L;
+    if (gEnvLua.gettop(L) >= 1 && gEnvLua.type(L, 1) == OVERRIDE_LUA_TTHREAD) {
+        auto *tv = reinterpret_cast<OverrideTValue *>(gEnvLua.toobject(L, 1));
+        if (tv) {
+            target = reinterpret_cast<lua_State *>(tv->value);
+        }
+    }
+    const auto *off = gEnvLua.offsets;
+    uint8_t *baseCi = *reinterpret_cast<uint8_t **>(reinterpret_cast<uint8_t *>(target) + off->luaStateBaseCi);
+    uint8_t *ci = *reinterpret_cast<uint8_t **>(reinterpret_cast<uint8_t *>(target) + off->luaStateCi);
+    gEnvLua.createtable(L, 16, 0);
+    int outTbl = gEnvLua.gettop(L);
+    int outCount = 0;
+    if (!baseCi || !ci) {
+        return 1;
+    }
+    for (uint8_t *cur = ci; cur > baseCi; cur -= off->callInfoStride) {
+        auto *funcTv = *reinterpret_cast<OverrideTValue **>(cur + off->callInfoFunc);
+        if (!funcTv || funcTv->tt != OVERRIDE_LUA_TFUNCTION) {
+            continue;
+        }
+        pushDebugInfoForClosure(L, reinterpret_cast<void *>(funcTv->value));
+        gEnvLua.rawseti(L, outTbl, ++outCount);
+    }
+    return 1;
+}
+
+static int l_debug_getsafeenv(lua_State *L) {
+    void *cl = resolveClosureOrLevel(L, 1);
+    if (!cl) {
+        return envRaiseError(L, "expected function");
+    }
+    const auto *off = gEnvLua.offsets;
+    uint8_t *clBytes = reinterpret_cast<uint8_t *>(cl);
+    uint8_t *envTbl = *reinterpret_cast<uint8_t **>(clBytes + off->closureEnv);
+    bool safe = envTbl ? (*reinterpret_cast<uint8_t *>(envTbl + off->tableSafeenv) != 0) : false;
+    gEnvLua.pushboolean(L, safe ? 1 : 0);
+    return 1;
+}
+
+static int l_debug_setsafeenv(lua_State *L) {
+    void *cl = resolveClosureOrLevel(L, 1);
+    if (!cl) {
+        return envRaiseError(L, "expected function");
+    }
+    bool safe = gEnvLua.toboolean(L, 2) != 0;
+    const auto *off = gEnvLua.offsets;
+    uint8_t *clBytes = reinterpret_cast<uint8_t *>(cl);
+    uint8_t *envTbl = *reinterpret_cast<uint8_t **>(clBytes + off->closureEnv);
+    if (envTbl) {
+        *reinterpret_cast<uint8_t *>(envTbl + off->tableSafeenv) = safe ? 1 : 0;
+    }
+    return 0;
+}
+
+static void applyDebugNameToClosure(lua_State *L, void *cl, const char *name, size_t len) {
+    const auto *off = gEnvLua.offsets;
+    uint8_t *clBytes = reinterpret_cast<uint8_t *>(cl);
+    if (*reinterpret_cast<uint8_t *>(clBytes + off->closureIsC)) {
+        const char *dup = strdup(name);
+        *reinterpret_cast<const char **>(clBytes + off->closureDebugname) = dup;
+    } else {
+        uint8_t *p = *reinterpret_cast<uint8_t **>(clBytes + off->closureP);
+        if (p) {
+            void *ts = gEnvLua.newLstr(L, name, len);
+            *reinterpret_cast<void **>(p + off->protoDebugname) = ts;
+        }
+    }
+    gDebugOverrides[cl].hasName = true;
+    gDebugOverrides[cl].name.assign(name, len);
+}
+
+static int l_debug_setname(lua_State *L) {
+    void *cl = resolveClosureOrLevel(L, 1);
+    if (!cl) {
+        return envRaiseError(L, "expected function");
+    }
+    size_t len = 0;
+    const char *name = gEnvLua.tolstring(L, 2, &len);
+    if (!name) {
+        return envRaiseError(L, "expected string name");
+    }
+    applyDebugNameToClosure(L, cl, name, len);
+    return 0;
+}
+
+static int l_debug_setinfo(lua_State *L) {
+    void *cl = resolveClosureOrLevel(L, 1);
+    if (!cl || gEnvLua.type(L, 2) != OVERRIDE_LUA_TTABLE) {
+        return envRaiseError(L, "debug.setinfo expects (function, table)");
+    }
+    const auto *off = gEnvLua.offsets;
+    uint8_t *clBytes = reinterpret_cast<uint8_t *>(cl);
+    bool isC = *reinterpret_cast<uint8_t *>(clBytes + off->closureIsC) != 0;
+    uint8_t *p = isC ? nullptr : *reinterpret_cast<uint8_t **>(clBytes + off->closureP);
+
+    gEnvLua.getfield(L, 2, "name");
+    if (gEnvLua.type(L, -1) == OVERRIDE_LUA_TSTRING) {
+        size_t len = 0;
+        const char *nm = gEnvLua.tolstring(L, -1, &len);
+        if (nm) {
+            applyDebugNameToClosure(L, cl, nm, len);
+        }
+    }
+    gEnvLua.settop(L, -2);
+
+    gEnvLua.getfield(L, 2, "currentline");
+    if (gEnvLua.type(L, -1) == OVERRIDE_LUA_TNUMBER) {
+        int line = gEnvLua.tointegerx(L, -1, nullptr);
+        if (p) {
+            *reinterpret_cast<int32_t *>(p + off->protoLinedefined) = line;
+        }
+        gDebugOverrides[cl].hasLine = true;
+        gDebugOverrides[cl].line = line;
+    }
+    gEnvLua.settop(L, -2);
+
+    gEnvLua.getfield(L, 2, "source");
+    if (gEnvLua.type(L, -1) == OVERRIDE_LUA_TSTRING) {
+        size_t len = 0;
+        const char *src = gEnvLua.tolstring(L, -1, &len);
+        if (src) {
+            if (p) {
+                void *ts = gEnvLua.newLstr(L, src, len);
+                *reinterpret_cast<void **>(p + off->protoSource) = ts;
+            }
+            gDebugOverrides[cl].hasSource = true;
+            gDebugOverrides[cl].source.assign(src, len);
+        }
+    }
+    gEnvLua.settop(L, -2);
+    return 0;
+}
+
+static int othWrapperCont(lua_State *L, int status) {
+    (void)status;
+    auto it = gOthStacks.find(L);
+    if (it != gOthStacks.end() && !it->second.empty()) {
+        it->second.pop_back();
+    }
+    return gEnvLua.gettop(L);
+}
+
+static int othWrapperEntry(lua_State *L) {
+    const auto *off = gEnvLua.offsets;
+    uint8_t *cl = reinterpret_cast<uint8_t *>(currentRunningClosure(L));
+    if (!cl || *reinterpret_cast<uint8_t *>(cl + off->closureNupvalues) < 2) {
+        return envRaiseError(L, "oth wrapper missing state");
+    }
+    auto *upv = reinterpret_cast<OverrideTValue *>(cl + off->closureCUpvals);
+    auto it = gHookedClosures.end();
+    (void)it;
+    int origRef = static_cast<int>(upv[1].value);
+    gOthStacks[L].push_back({L, origRef});
+
+    envPushValueOrNil(L, &upv[0]);
+    gEnvLua.insert(L, 1);
+    void *funcPtr = gEnvLua.toobject(L, 1);
+    gEnvLua.luaD_call(L, funcPtr, OVERRIDE_LUA_MULTRET, 1);
+    uint8_t st = *reinterpret_cast<uint8_t *>(reinterpret_cast<uint8_t *>(L) + off->luaStateStatus);
+    if (st == OVERRIDE_LUA_YIELD || st == OVERRIDE_LUA_BREAK) {
+        return -1;
+    }
+    auto &stack = gOthStacks[L];
+    if (!stack.empty()) {
+        stack.pop_back();
+    }
+    return gEnvLua.gettop(L);
+}
+
+static int l_oth_hook(lua_State *L) {
+    if (gEnvLua.type(L, 1) != OVERRIDE_LUA_TFUNCTION || gEnvLua.type(L, 2) != OVERRIDE_LUA_TFUNCTION) {
+        return envRaiseError(L, "oth.hook expects (target, callback)");
+    }
+    gEnvLua.pushvalue(L, 1);
+    l_clonefunction(L);
+    int rootRef = gEnvLua.ref(L, -1);
+    gEnvLua.settop(L, -2);
+
+    gEnvLua.pushvalue(L, 2);
+    gEnvLua.pushinteger(L, rootRef);
+    gEnvLua.pushcclosurek(L, othWrapperEntry, "oth_hook", 2, othWrapperCont);
+    auto *wTv = reinterpret_cast<OverrideTValue *>(gEnvLua.toobject(L, -1));
+    if (wTv && wTv->tt == OVERRIDE_LUA_TFUNCTION) {
+        envMarkExecutorClosure(reinterpret_cast<void *>(wTv->value));
+    }
+    int wrapIdx = gEnvLua.gettop(L);
+    return performHookFunction(L, 1, wrapIdx);
+}
+
+static int l_oth_unhook(lua_State *L) {
+    return l_restorefunction(L);
+}
+
+static int l_oth_get_original_thread(lua_State *L) {
+    auto it = gOthStacks.find(L);
+    if (it == gOthStacks.end() || it->second.empty() || !it->second.back().origThread) {
+        gEnvLua.pushnil(L);
+        return 1;
+    }
+    lua_State *orig = it->second.back().origThread;
+    gEnvLua.pushnil(L);
+    auto *tv = reinterpret_cast<OverrideTValue *>(gEnvLua.toobject(L, -1));
+    tv->value = reinterpret_cast<uint64_t>(orig);
+    tv->extra = 0;
+    tv->tt = OVERRIDE_LUA_TTHREAD;
+    return 1;
+}
+
+static int l_oth_get_root_callback(lua_State *L) {
+    auto it = gOthStacks.find(L);
+    if (it == gOthStacks.end() || it->second.empty() || it->second.back().rootRef == 0) {
+        gEnvLua.pushnil(L);
+        return 1;
+    }
+    gEnvLua.getref(L, it->second.back().rootRef);
+    return 1;
+}
+
+static int l_oth_is_hook_thread(lua_State *L) {
+    auto it = gOthStacks.find(L);
+    gEnvLua.pushboolean(L, (it != gOthStacks.end() && !it->second.empty()) ? 1 : 0);
+    return 1;
+}
+
+static const char *const kCheckCallerAliases[] = {"checkcaller"};
+static const char *const kIsOurThreadAliases[] = {"isourthread"};
+static const char *const kGetCallingScriptAliases[] = {"getcallingscript"};
+static const char *const kIsCClosureAliases[] = {"iscclosure"};
+static const char *const kIsLClosureAliases[] = {"islclosure"};
+static const char *const kIsExecClosureAliases[] = {"isexecutorclosure", "checkclosure", "isourclosure"};
+static const char *const kIsNewCClosureAliases[] = {"isnewcclosure"};
+static const char *const kCloneFunctionAliases[] = {"clonefunction"};
+static const char *const kNewCClosureAliases[] = {"newcclosure"};
+static const char *const kNewLClosureAliases[] = {"newlclosure"};
+static const char *const kHookFunctionAliases[] = {"hookfunction", "replaceclosure"};
+static const char *const kRestoreFunctionAliases[] = {"restorefunction"};
+static const char *const kIsFunctionHookedAliases[] = {"isfunctionhooked"};
+static const char *const kHookMetamethodAliases[] = {"hookmetamethod"};
+static const char *const kLoadstringAliases[] = {"loadstring"};
+static const char *const kGetgenvAliases[] = {"getgenv"};
+static const char *const kGetrenvAliases[] = {"getrenv"};
+static const char *const kGetregAliases[] = {"getreg", "getregistry", "debug.getregistry"};
+static const char *const kGetgcAliases[] = {"getgc"};
+static const char *const kFiltergcAliases[] = {"filtergc"};
+static const char *const kGetRawMtAliases[] = {"getrawmetatable"};
+static const char *const kSetRawMtAliases[] = {"setrawmetatable"};
+static const char *const kIsReadOnlyAliases[] = {"isreadonly"};
+static const char *const kSetReadOnlyAliases[] = {"setreadonly"};
+static const char *const kMakeReadOnlyAliases[] = {"makereadonly"};
+static const char *const kMakeWritableAliases[] = {"makewritable"};
+static const char *const kGetNamecallAliases[] = {"getnamecallmethod"};
+static const char *const kSetNamecallAliases[] = {"setnamecallmethod"};
+static const char *const kGetIdentityAliases[] = {"getthreadidentity", "getidentity", "getthreadcontext"};
+static const char *const kSetIdentityAliases[] = {"setthreadidentity", "setidentity", "setthreadcontext"};
+static const char *const kIdentifyExecutorAliases[] = {"identifyexecutor", "getexecutorname"};
+static const char *const kGetHwidAliases[] = {"gethwid"};
+static const char *const kGetFunctionHashAliases[] = {"getfunctionhash"};
+
+}
+
+bool envHasApi(void) {
+    return gEnvRegistered && gEnvLua.offsets != nullptr && gEnvLua.base_state != nullptr;
+}
+
+uintptr_t envAtRva(uintptr_t rva) {
+    return rva ? (static_cast<uintptr_t>(gEnvLua.slide) + rva) : 0;
+}
+
+int envSafePCall(lua_State *L, int nargs, int nresults, int errfunc) {
+    const auto *off = gEnvLua.offsets;
+    uint8_t *base = reinterpret_cast<uint8_t *>(L);
+    uint8_t *stack = *reinterpret_cast<uint8_t **>(base + off->luaStateStack);
+    uint8_t *top = *reinterpret_cast<uint8_t **>(base + off->luaStateTop);
+    uint8_t *func = top - static_cast<ptrdiff_t>(nargs + 1) * sizeof(OverrideTValue);
+    ptrdiff_t oldFunc = func - stack;
+    ptrdiff_t ef = 0;
+    if (errfunc != 0) {
+        uint8_t *efPtr = reinterpret_cast<uint8_t *>(gEnvLua.toobject(L, errfunc));
+        if (efPtr) {
+            ef = efPtr - stack;
+        }
+    }
+    OverrideLuaCallS c{func, nresults};
+    return gEnvLua.luaD_pcall(L, gEnvLua.luaF_call, &c, oldFunc, ef);
+}
+
+int envRaiseError(lua_State *L, const char *msg) {
+    gEnvLua.getfield(L, OVERRIDE_LUA_GLOBALSINDEX, "error");
+    gEnvLua.pushstring(L, msg ? msg : "error");
+    gEnvLua.pushinteger(L, 2);
+    gEnvLua.call(L, 2, 0);
+    return 0;
+}
+
+int envYieldableCall(lua_State *L, int nargs, int nresults) {
+    const auto *off = gEnvLua.offsets;
+    uint8_t *top = *reinterpret_cast<uint8_t **>(reinterpret_cast<uint8_t *>(L) + off->luaStateTop);
+    void *func = top - static_cast<ptrdiff_t>(nargs + 1) * sizeof(OverrideTValue);
+    gEnvLua.luaD_call(L, func, nresults, 1);
+    uint8_t st = *reinterpret_cast<uint8_t *>(reinterpret_cast<uint8_t *>(L) + off->luaStateStatus);
+    return (st == OVERRIDE_LUA_YIELD || st == OVERRIDE_LUA_BREAK) ? -1 : 0;
+}
+
+void envRegisterFunction(lua_State *L, int tableIdx, const char *name, lua_CFunction fn, lua_Continuation cont, int nup) {
+    gEnvLua.pushcclosurek(L, fn, name, nup, cont ? cont : passthroughCont);
+    auto *tv = reinterpret_cast<OverrideTValue *>(gEnvLua.toobject(L, -1));
+    if (tv && tv->tt == OVERRIDE_LUA_TFUNCTION) {
+        envMarkExecutorClosure(reinterpret_cast<void *>(tv->value));
+    }
+    gEnvLua.setfield(L, tableIdx, name);
+}
+
+void envEnsureSubtable(lua_State *L, int rootIdx, const char *name) {
+    int absRoot = rootIdx < 0 ? (gEnvLua.gettop(L) + rootIdx + 1) : rootIdx;
+    gEnvLua.rawgetfield(L, absRoot, name);
+    if (gEnvLua.type(L, -1) != OVERRIDE_LUA_TTABLE) {
+        gEnvLua.settop(L, -2);
+        gEnvLua.createtable(L, 0, 8);
+        gEnvLua.pushvalue(L, -1);
+        gEnvLua.rawsetfield(L, absRoot, name);
+    }
+}
+
+void envRegisterAliases(lua_State *L, const char *const *paths, size_t count, lua_CFunction fn, lua_Continuation cont) {
+    int envIdx = gEnvLua.gettop(L);
+    for (size_t i = 0; i < count; i++) {
+        const char *path = paths[i];
+        std::vector<std::string> parts;
+        const char *start = path;
+        while (const char *dot = strchr(start, '.')) {
+            parts.emplace_back(start, static_cast<size_t>(dot - start));
+            start = dot + 1;
+        }
+        parts.emplace_back(start);
+
+        int cur = envIdx;
+        for (size_t p = 0; p + 1 < parts.size(); p++) {
+            envEnsureSubtable(L, cur, parts[p].c_str());
+            cur = gEnvLua.gettop(L);
+        }
+        envRegisterFunction(L, cur, parts.back().c_str(), fn, cont);
+        gEnvLua.settop(L, envIdx);
+    }
+}
+
+void envPushValueOrNil(lua_State *L, const OverrideTValue *tv) {
+    gEnvLua.pushnil(L);
+    if (!tv || tv->tt == OVERRIDE_LUA_TNONE || tv->tt == OVERRIDE_LUA_TNIL) {
+        return;
+    }
+    auto *dst = reinterpret_cast<OverrideTValue *>(gEnvLua.toobject(L, -1));
+    if (dst) {
+        *dst = *tv;
+    }
+}
+
+bool envIsExecutorThread(lua_State *L) {
+    if (!L || !gEnvLua.offsets || !gEnvLua.getthreaddata) {
+        return false;
+    }
+    const auto *off = gEnvLua.offsets;
+    uint8_t *extra = reinterpret_cast<uint8_t *>(gEnvLua.getthreaddata(L));
+    if (!extra) {
+        return false;
+    }
+    uint64_t caps = *reinterpret_cast<uint64_t *>(extra + off->extraCapabilities);
+    void *scriptPtr = *reinterpret_cast<void **>(extra + off->extraScript);
+    return (caps & OVERRIDE_EXECUTOR_CAP_BIT) != 0 && scriptPtr == nullptr;
+}
+
+void envMarkExecutorThread(lua_State *L) {
+    if (!L || !gEnvLua.offsets || !gEnvLua.getthreaddata) {
+        return;
+    }
+    const auto *off = gEnvLua.offsets;
+    uint8_t *extra = reinterpret_cast<uint8_t *>(gEnvLua.getthreaddata(L));
+    if (!extra) {
+        return;
+    }
+    *reinterpret_cast<uint64_t *>(extra + off->extraCapabilities) = OVERRIDE_FULL_CAPS;
+    *reinterpret_cast<void **>(extra + off->extraScript) = nullptr;
+    *reinterpret_cast<void **>(extra + off->extraScript + 8) = nullptr;
+}
+
+void envMarkExecutorClosure(const void *cl) {
+    if (cl) {
+        gExecutorClosures.insert(cl);
+    }
+}
+
+bool envIsExecutorClosurePtr(const void *cl) {
+    if (!cl || !gEnvLua.offsets) {
+        return false;
+    }
+    if (gExecutorClosures.find(cl) != gExecutorClosures.end()) {
+        return true;
+    }
+    const auto *off = gEnvLua.offsets;
+    const uint8_t *bytes = reinterpret_cast<const uint8_t *>(cl);
+    uint8_t isC = *reinterpret_cast<const uint8_t *>(bytes + off->closureIsC);
+    if (isC) {
+        const void *fn = *reinterpret_cast<const void *const *>(bytes + off->closureF);
+        return isAddressInSelfImage(fn);
+    }
+    const uint8_t *proto = *reinterpret_cast<const uint8_t *const *>(bytes + off->closureP);
+    if (!proto) {
+        return false;
+    }
+    const void *caps = *reinterpret_cast<const void *const *>(proto + off->protoCaps);
+    if (caps && *reinterpret_cast<const uint64_t *>(caps) == OVERRIDE_FULL_CAPS) {
+        return true;
+    }
+    return false;
+}
+
+bool envIsNewCClosurePtr(const void *cl) {
+    return gNewCClosures.find(cl) != gNewCClosures.end();
+}
+
+void envMarkNewCClosurePtr(const void *cl, int targetRef) {
+    if (cl) {
+        gNewCClosures[cl] = targetRef;
+    }
+}
+
+int envGetNewCClosureTargetRef(const void *cl) {
+    auto it = gNewCClosures.find(cl);
+    return it != gNewCClosures.end() ? it->second : 0;
+}
+
+void envCopyProtoCapsRecursive(void *proto, const uint64_t *capsPtr) {
+    const auto *off = gEnvLua.offsets;
+    if (!proto) {
+        return;
+    }
+    uint8_t *p = reinterpret_cast<uint8_t *>(proto);
+    *reinterpret_cast<const void **>(p + off->protoCaps) = capsPtr;
+    int32_t sizep = *reinterpret_cast<int32_t *>(p + off->protoSizeP);
+    void **subs = *reinterpret_cast<void ***>(p + off->protoP);
+    for (int32_t i = 0; i < sizep && subs; i++) {
+        envCopyProtoCapsRecursive(subs[i], capsPtr);
+    }
+}
+
+std::string envHashSHA384Hex(const uint8_t *bytes, size_t len) {
+    static const char kHex[] = "0123456789abcdef";
+    std::string out;
+    out.resize(len * 2);
+    for (size_t i = 0; i < len; i++) {
+        out[i * 2] = kHex[(bytes[i] >> 4) & 0xF];
+        out[i * 2 + 1] = kHex[bytes[i] & 0xF];
+    }
+    return out;
+}
+
+NSString *envPersistentHWID(void) {
+    static NSString *cached = nil;
+    if (cached) {
+        return cached;
+    }
+    NSUserDefaults *ud = [NSUserDefaults standardUserDefaults];
+    NSString *saved = [ud stringForKey:@"OverridePersistentHWID"];
+    if (!saved || saved.length < 16) {
+        NSUUID *idfv = [[UIDevice currentDevice] identifierForVendor];
+        NSString *raw = idfv ? idfv.UUIDString : [[NSUUID UUID] UUIDString];
+        NSData *utf8 = [raw dataUsingEncoding:NSUTF8StringEncoding];
+        uint8_t digest[CC_SHA256_DIGEST_LENGTH];
+        CC_SHA256(utf8.bytes, static_cast<CC_LONG>(utf8.length), digest);
+        std::string hex = envHashSHA384Hex(digest, sizeof(digest));
+        saved = [NSString stringWithUTF8String:hex.c_str()];
+        [ud setObject:saved forKey:@"OverridePersistentHWID"];
+        [ud synchronize];
+    }
+    cached = saved;
+    return cached;
+}
+
+void OverrideRegisterEnvAPI(lua_State *L, const OverrideLuaAPI *api) {
+    if (!L || !api) {
+        return;
+    }
+    gEnvLua = *api;
+    gEnvLua.base_state = L;
+    gEnvRegistered = true;
+
+    int savedTop = gEnvLua.gettop(L);
+
+    if (gRenvRef != 0) {
+        gEnvLua.unref(L, gRenvRef);
+        gRenvRef = 0;
+    }
+    if (gGenvRef != 0) {
+        gEnvLua.unref(L, gGenvRef);
+        gGenvRef = 0;
+    }
+
+    gEnvLua.pushvalue(L, OVERRIDE_LUA_GLOBALSINDEX);
+    gRenvRef = gEnvLua.ref(L, -1);
+    gEnvLua.settop(L, -2);
+
+    gEnvLua.createtable(L, 0, 128);
+    int envIdx = gEnvLua.gettop(L);
+
+    gEnvLua.createtable(L, 0, 2);
+    gEnvLua.getref(L, gRenvRef);
+    gEnvLua.setfield(L, -2, "__index");
+    gEnvLua.setmetatable(L, envIdx);
+
+    gEnvLua.getref(L, gRenvRef);
+    gEnvLua.getfield(L, -1, "debug");
+    int rDebugIdx = gEnvLua.gettop(L);
+    gEnvLua.createtable(L, 0, 32);
+    int eDebugIdx = gEnvLua.gettop(L);
+    if (gEnvLua.type(L, rDebugIdx) == OVERRIDE_LUA_TTABLE) {
+        gEnvLua.createtable(L, 0, 1);
+        gEnvLua.pushvalue(L, rDebugIdx);
+        gEnvLua.setfield(L, -2, "__index");
+        gEnvLua.setmetatable(L, eDebugIdx);
+    }
+    gEnvLua.setfield(L, envIdx, "debug");
+    gEnvLua.settop(L, envIdx);
+
+    envRegisterAliases(L, kCheckCallerAliases, 1, l_checkcaller);
+    envRegisterAliases(L, kIsOurThreadAliases, 1, l_isourthread);
+    envRegisterAliases(L, kGetCallingScriptAliases, 1, l_getcallingscript);
+    envRegisterAliases(L, kIsCClosureAliases, 1, l_iscclosure);
+    envRegisterAliases(L, kIsLClosureAliases, 1, l_islclosure);
+    envRegisterAliases(L, kIsExecClosureAliases, 3, l_isexecutorclosure);
+    envRegisterAliases(L, kIsNewCClosureAliases, 1, l_isnewcclosure);
+    envRegisterAliases(L, kCloneFunctionAliases, 1, l_clonefunction);
+    envRegisterAliases(L, kNewCClosureAliases, 1, l_newcclosure);
+    envRegisterAliases(L, kNewLClosureAliases, 1, l_newlclosure);
+    envRegisterAliases(L, kHookFunctionAliases, 2, l_hookfunction);
+    envRegisterAliases(L, kRestoreFunctionAliases, 1, l_restorefunction);
+    envRegisterAliases(L, kIsFunctionHookedAliases, 1, l_isfunctionhooked);
+    envRegisterAliases(L, kHookMetamethodAliases, 1, l_hookmetamethod);
+    envRegisterAliases(L, kLoadstringAliases, 1, l_loadstring);
+    envRegisterAliases(L, kGetgenvAliases, 1, l_getgenv);
+    envRegisterAliases(L, kGetrenvAliases, 1, l_getrenv);
+    envRegisterAliases(L, kGetregAliases, 3, l_getreg);
+    envRegisterAliases(L, kGetgcAliases, 1, l_getgc);
+    envRegisterAliases(L, kFiltergcAliases, 1, l_filtergc);
+    envRegisterAliases(L, kGetRawMtAliases, 1, l_getrawmetatable);
+    envRegisterAliases(L, kSetRawMtAliases, 1, l_setrawmetatable);
+    envRegisterAliases(L, kIsReadOnlyAliases, 1, l_isreadonly);
+    envRegisterAliases(L, kSetReadOnlyAliases, 1, l_setreadonly);
+    envRegisterAliases(L, kMakeReadOnlyAliases, 1, l_makereadonly);
+    envRegisterAliases(L, kMakeWritableAliases, 1, l_makewritable);
+    envRegisterAliases(L, kGetNamecallAliases, 1, l_getnamecallmethod);
+    envRegisterAliases(L, kSetNamecallAliases, 1, l_setnamecallmethod);
+    envRegisterAliases(L, kGetIdentityAliases, 3, l_getthreadidentity);
+    envRegisterAliases(L, kSetIdentityAliases, 3, l_setthreadidentity);
+    envRegisterAliases(L, kIdentifyExecutorAliases, 2, l_identifyexecutor);
+    envRegisterAliases(L, kGetHwidAliases, 1, l_gethwid);
+    envRegisterAliases(L, kGetFunctionHashAliases, 1, l_getfunctionhash);
+
+    envEnsureSubtable(L, envIdx, "debug");
+    int dbgSub = gEnvLua.gettop(L);
+    envRegisterFunction(L, dbgSub, "getconstant", l_debug_getconstant);
+    envRegisterFunction(L, dbgSub, "getconstants", l_debug_getconstants);
+    envRegisterFunction(L, dbgSub, "setconstant", l_debug_setconstant);
+    envRegisterFunction(L, dbgSub, "getproto", l_debug_getproto);
+    envRegisterFunction(L, dbgSub, "getprotos", l_debug_getprotos);
+    envRegisterFunction(L, dbgSub, "getupvalue", l_debug_getupvalue);
+    envRegisterFunction(L, dbgSub, "getupvalues", l_debug_getupvalues);
+    envRegisterFunction(L, dbgSub, "setupvalue", l_debug_setupvalue);
+    envRegisterFunction(L, dbgSub, "getstack", l_debug_getstack);
+    envRegisterFunction(L, dbgSub, "setstack", l_debug_setstack);
+    envRegisterFunction(L, dbgSub, "getinfo", l_debug_getinfo);
+    envRegisterFunction(L, dbgSub, "isvalidlevel", l_debug_isvalidlevel);
+    envRegisterFunction(L, dbgSub, "getcallstack", l_debug_getcallstack);
+    envRegisterFunction(L, dbgSub, "getsafeenv", l_debug_getsafeenv);
+    envRegisterFunction(L, dbgSub, "setsafeenv", l_debug_setsafeenv);
+    envRegisterFunction(L, dbgSub, "setinfo", l_debug_setinfo);
+    envRegisterFunction(L, dbgSub, "setname", l_debug_setname);
+    gEnvLua.settop(L, envIdx);
+
+    envEnsureSubtable(L, envIdx, "oth");
+    int othSub = gEnvLua.gettop(L);
+    envRegisterFunction(L, othSub, "hook", l_oth_hook);
+    envRegisterFunction(L, othSub, "unhook", l_oth_unhook);
+    envRegisterFunction(L, othSub, "get_original_thread", l_oth_get_original_thread);
+    envRegisterFunction(L, othSub, "get_root_callback", l_oth_get_root_callback);
+    envRegisterFunction(L, othSub, "is_hook_thread", l_oth_is_hook_thread);
+    gEnvLua.settop(L, envIdx);
+
+    gEnvLua.settop(L, envIdx);
+    gGenvRef = gEnvLua.ref(L, envIdx);
+
+    envRegisterCryptAndCodecLibs(L, envIdx);
+    envRegisterFilesystemAndNetworkLibs(L, envIdx);
+    envRegisterRobloxAndDrawingLibs(L, envIdx);
+
+    gEnvLua.settop(L, savedTop);
+
+    envInstallEngineHooks();
+}
+
+void OverrideAttachThreadEnv(lua_State *L) {
+    if (!L || !envHasApi() || gGenvRef == 0) {
+        return;
+    }
+    envMarkExecutorThread(L);
+    int savedTop = gEnvLua.gettop(L);
+    gEnvLua.createtable(L, 0, 16);
+    int threadEnv = gEnvLua.gettop(L);
+    gEnvLua.createtable(L, 0, 2);
+    gEnvLua.getref(L, gGenvRef);
+    gEnvLua.setfield(L, -2, "__index");
+    gEnvLua.setmetatable(L, threadEnv);
+    gEnvLua.replace(L, OVERRIDE_LUA_GLOBALSINDEX);
+    gEnvLua.settop(L, savedTop);
+}
+
+void OverridePumpEnvFrame(lua_State *L) {
+    if (!L || !envHasApi()) {
+        return;
+    }
+    envPumpNetworkingAndDrawingFrame(L);
+}
+
+void OverridePushGenv(lua_State *L) {
+    if (!L || !envHasApi() || gGenvRef == 0) {
+        return;
+    }
+    gEnvLua.getref(L, gGenvRef);
+}
+
+void OverrideResetEnvAPI(void) {
+    gHookedClosures.clear();
+    gExecutorClosures.clear();
+    gNewCClosures.clear();
+    gDebugOverrides.clear();
+    gOthStacks.clear();
+    gHookTrampolineProtoRef = 0;
+    gGenvRef = 0;
+    gRenvRef = 0;
+    gEnvRegistered = false;
+    envResetLibState();
+    envResetRobloxAndDrawingState();
+}

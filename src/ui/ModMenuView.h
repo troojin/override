@@ -9,13 +9,9 @@ NS_ASSUME_NONNULL_BEGIN
 + (void)hideMenu;
 + (void)toggleMenu;
 + (void)unloadMenu;
-
-+ (void)setTitle:(NSString *)title;
-+ (void)addTab:(NSString *)tabName;
-+ (void)addLabel:(NSString *)text toTab:(NSString *)tabName;
-+ (void)addButton:(NSString *)title toTab:(NSString *)tabName onTap:(void (^)(void))onTap;
-+ (void)addToggle:(NSString *)title toTab:(NSString *)tabName initial:(BOOL)initial onChange:(void (^)(BOOL enabled))onChange;
-+ (void)addSlider:(NSString *)title toTab:(NSString *)tabName min:(float)min max:(float)max initial:(float)initial onChange:(void (^)(float value))onChange;
++ (void)setOnRunScript:(void (^)(NSString *source))handler;
++ (void)showToast:(NSString *)message;
++ (void)appendLog:(NSString *)message;
 
 @end
 

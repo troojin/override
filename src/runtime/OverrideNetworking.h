@@ -1,0 +1,37 @@
+#import <Foundation/Foundation.h>
+
+NS_ASSUME_NONNULL_BEGIN
+
+@interface OverrideHTTPResponse : NSObject
+
+@property (nonatomic, assign) BOOL success;
+@property (nonatomic, assign) NSInteger statusCode;
+@property (nonatomic, copy) NSString *statusMessage;
+@property (nonatomic, copy) NSDictionary<NSString *, NSString *> *headers;
+@property (nonatomic, copy) NSString *body;
+
+@end
+
+@interface OverrideWebSocketClient : NSObject
+
+@property (nonatomic, copy, nullable) void (^onMessage)(NSString *message);
+@property (nonatomic, copy, nullable) void (^onClose)(void);
+@property (nonatomic, assign, readonly) BOOL isOpen;
+
++ (nullable instancetype)connectToURLString:(NSString *)urlString
+                                    headers:(nullable NSDictionary<NSString *, NSString *> *)headers;
+- (void)sendText:(NSString *)text;
+- (void)close;
+
+@end
+
+@interface OverrideNetworking : NSObject
+
++ (OverrideHTTPResponse *)performRequestWithURL:(NSString *)urlString
+                                         method:(nullable NSString *)method
+                                        headers:(nullable NSDictionary<NSString *, NSString *> *)headers
+                                           body:(nullable NSString *)body;
+
+@end
+
+NS_ASSUME_NONNULL_END

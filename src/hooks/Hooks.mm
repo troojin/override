@@ -3,6 +3,7 @@
 #import <stdint.h>
 #import "hooks/Hooks.h"
 #import "ui/ModMenuView.h"
+#import "menu/OverrideMenu.h"
 
 static NSMutableDictionary<NSString *, NSValue *> *origIMPs(void) {
     static NSMutableDictionary<NSString *, NSValue *> *dict = nil;
@@ -65,27 +66,35 @@ static uintptr_t (*lookupOrig2Ptr(id self, SEL _cmd))(id, SEL, uintptr_t, uintpt
 static uintptr_t hook_joinOnePtr(id self, SEL _cmd, uintptr_t a) {
     uintptr_t (*orig)(id, SEL, uintptr_t) = lookupOrig1Ptr(self, _cmd);
     uintptr_t res = orig ? orig(self, _cmd, a) : 0;
+    [ModMenuManager appendLog:[NSString stringWithFormat:@"Hook join: %s", sel_getName(_cmd)]];
     [ModMenuManager showMenu];
+    [OverrideMenu onSessionStarted];
     return res;
 }
 
 static uintptr_t hook_joinTwoPtr(id self, SEL _cmd, uintptr_t a, uintptr_t b) {
     uintptr_t (*orig)(id, SEL, uintptr_t, uintptr_t) = lookupOrig2Ptr(self, _cmd);
     uintptr_t res = orig ? orig(self, _cmd, a, b) : 0;
+    [ModMenuManager appendLog:[NSString stringWithFormat:@"Hook join: %s", sel_getName(_cmd)]];
     [ModMenuManager showMenu];
+    [OverrideMenu onSessionStarted];
     return res;
 }
 
 static uintptr_t hook_leaveZeroPtr(id self, SEL _cmd) {
-    [ModMenuManager unloadMenu];
     uintptr_t (*orig)(id, SEL) = lookupOrig0Ptr(self, _cmd);
-    return orig ? orig(self, _cmd) : 0;
+    uintptr_t res = orig ? orig(self, _cmd) : 0;
+    [ModMenuManager appendLog:[NSString stringWithFormat:@"Hook leave: %s", sel_getName(_cmd)]];
+    [OverrideMenu onSessionEnded];
+    return res;
 }
 
 static uintptr_t hook_leaveOnePtr(id self, SEL _cmd, uintptr_t a) {
-    [ModMenuManager unloadMenu];
     uintptr_t (*orig)(id, SEL, uintptr_t) = lookupOrig1Ptr(self, _cmd);
-    return orig ? orig(self, _cmd, a) : 0;
+    uintptr_t res = orig ? orig(self, _cmd, a) : 0;
+    [ModMenuManager appendLog:[NSString stringWithFormat:@"Hook leave: %s", sel_getName(_cmd)]];
+    [OverrideMenu onSessionEnded];
+    return res;
 }
 
 static BOOL classDeclaresSelector(Class cls, SEL sel) {

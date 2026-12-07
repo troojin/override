@@ -2,5 +2,7 @@ toolchain/
 dist/
 *.dylib
 *.o
+*.a
+third_party/luau/build/
 .theos/
 packages/
