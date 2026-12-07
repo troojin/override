@@ -1,6 +1,6 @@
 #pragma once
 
-#include "runtime/OverrideLuaAPI.h"
+#include "runtime/bridge/OverrideLuaAPI.h"
 
 void OverrideRegisterEnvAPI(lua_State *L, const OverrideLuaAPI *api);
 void OverrideAttachThreadEnv(lua_State *L);

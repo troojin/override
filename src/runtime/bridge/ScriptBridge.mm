@@ -11,9 +11,9 @@
 #include "Luau/Compiler.h"
 #include "Luau/Parser.h"
 #import "config/Offsets.h"
-#import "runtime/OverrideEnvAPI.h"
-#import "runtime/OverrideLuaAPI.h"
-#import "runtime/ScriptBridge.h"
+#import "runtime/env/OverrideEnvAPI.h"
+#import "runtime/bridge/OverrideLuaAPI.h"
+#import "runtime/bridge/ScriptBridge.h"
 #import "ui/ModMenuView.h"
 
 namespace {
@@ -85,6 +85,7 @@ struct ScopedUnfairLock {
 static ResolvedAPI gAPI;
 static OverrideLuaAPI gEnvAPI;
 static lua_State *gRegisteredEnvState = nullptr;
+static NSString *gLastAttachDiag = nil;
 static os_unfair_lock gBridgeLock = OS_UNFAIR_LOCK_INIT;
 static NSMutableArray<NSString *> *gExecQueue = nil;
 
@@ -106,7 +107,34 @@ static NSMutableArray<NSString *> *queueLocked() {
 }
 
 static bool isPlausiblePtr(uintptr_t p) {
-    return p >= 0x100000000ULL && p < 0x0000800000000000ULL && (p & 0x7ULL) == 0;
+    uintptr_t stripped = p & 0x00FFFFFFFFFFFFFFULL;
+    return stripped >= 0x100000000ULL && stripped < 0x0000800000000000ULL && (stripped & 0x7ULL) == 0;
+}
+
+static bool isPlausibleAnyAlignPtr(uintptr_t p) {
+    uintptr_t stripped = p & 0x00FFFFFFFFFFFFFFULL;
+    return stripped >= 0x100000000ULL && stripped < 0x0000800000000000ULL;
+}
+
+static std::string readJobName(uintptr_t jobAddr) {
+    if (!isPlausiblePtr(jobAddr)) {
+        return {};
+    }
+    const uint8_t *s = reinterpret_cast<const uint8_t *>(jobAddr + 0x18);
+    int8_t tag = static_cast<int8_t>(s[23]);
+    if (tag < 0) {
+        uintptr_t ptr = *reinterpret_cast<const uintptr_t *>(s);
+        size_t len = *reinterpret_cast<const size_t *>(s + 8);
+        if (!isPlausibleAnyAlignPtr(ptr) || len == 0 || len > 64) {
+            return {};
+        }
+        return std::string(reinterpret_cast<const char *>(ptr), len);
+    }
+    uint8_t len = static_cast<uint8_t>(tag);
+    if (len == 0 || len > 22) {
+        return {};
+    }
+    return std::string(reinterpret_cast<const char *>(s), len);
 }
 
 static const VersionOffsets *selectVersionOffsets() {
@@ -192,6 +220,17 @@ static void bridgeLogMessage(const char *msg) {
     }
 }
 
+static int bridgeGetRef(lua_State *L, int ref) {
+    if (!L || !gEnvAPI.rawgeti || !gEnvAPI.pushnil) {
+        return 0;
+    }
+    if (ref <= 0) {
+        gEnvAPI.pushnil(L);
+        return 0;
+    }
+    return gEnvAPI.rawgeti(L, OVERRIDE_LUA_REGISTRYINDEX, ref);
+}
+
 static void populateEnvAPI(intptr_t slide, const VersionOffsets *off) {
     auto at = [slide](uintptr_t rva) -> uintptr_t {
         return rva ? (static_cast<uintptr_t>(slide) + rva) : 0;
@@ -257,7 +296,7 @@ static void populateEnvAPI(intptr_t slide, const VersionOffsets *off) {
     gEnvAPI.setupvalue = reinterpret_cast<decltype(gEnvAPI.setupvalue)>(at(off->luaSetUpvalue));
     gEnvAPI.ref = reinterpret_cast<decltype(gEnvAPI.ref)>(at(off->luaRef));
     gEnvAPI.unref = reinterpret_cast<decltype(gEnvAPI.unref)>(at(off->luaUnref));
-    gEnvAPI.getref = reinterpret_cast<decltype(gEnvAPI.getref)>(at(off->luaGetRef));
+    gEnvAPI.getref = bridgeGetRef;
     gEnvAPI.clonefunction = reinterpret_cast<decltype(gEnvAPI.clonefunction)>(at(off->luaCloneFunction));
     gEnvAPI.namecallatom = reinterpret_cast<decltype(gEnvAPI.namecallatom)>(at(off->luaNamecallAtom));
     gEnvAPI.call = reinterpret_cast<decltype(gEnvAPI.call)>(at(off->luaCall));
@@ -296,6 +335,7 @@ static void ensureEnvRegistered(lua_State *baseState, void *sc) {
     gEnvAPI.script_context = sc;
     OverrideRegisterEnvAPI(baseState, &gEnvAPI);
     gRegisteredEnvState = baseState;
+    [ModMenuManager appendLog:[NSString stringWithFormat:@"Env registered on VM L=0x%lx", (unsigned long)baseState]];
 }
 
 static bool resolveRobloxLib() {
@@ -317,6 +357,7 @@ static bool resolveRobloxLib() {
         }
     }
     if (!found) {
+        gLastAttachDiag = @"RobloxLib.framework/RobloxLib not loaded";
         return false;
     }
 
@@ -344,7 +385,11 @@ static bool resolveRobloxLib() {
     gAPI.getSingleSurfaceApp   = reinterpret_cast<FnGetSingleSurfaceApp>(at(off->getSingleSurfaceApp));
     gAPI.singleSurfaceIsInGame = reinterpret_cast<FnSingleSurfaceIsInGame>(at(off->singleSurfaceIsInGame));
     populateEnvAPI(slide, off);
-    return gAPI.valid();
+    if (!gAPI.valid()) {
+        gLastAttachDiag = [NSString stringWithFormat:@"ResolvedAPI invalid slide=0x%lx ver=%s", (long)slide, off ? off->shortVersion : "nil"];
+        return false;
+    }
+    return true;
 }
 
 static bool compileForRoblox(const char *src, size_t len, std::string &outBytecode, std::string &outError) {
@@ -384,7 +429,7 @@ static lua_State *decodeGlobalState(void *scriptContext) {
         return nullptr;
     }
     const VersionOffsets *off = gAPI.off;
-    for (uint32_t idx = 0; idx < 3; idx++) {
+    for (uint32_t idx = 0; idx < 8; idx++) {
         uintptr_t encAddr = reinterpret_cast<uintptr_t>(scriptContext) +
                             off->scriptContextState0 +
                             static_cast<uintptr_t>(idx) * off->scriptContextStride;
@@ -397,9 +442,17 @@ static lua_State *decodeGlobalState(void *scriptContext) {
         if (!isPlausiblePtr(candidate)) {
             continue;
         }
+        const uint8_t *rawObj = reinterpret_cast<const uint8_t *>(candidate);
+        if (rawObj[1] != OVERRIDE_LUA_TTHREAD) {
+            continue;
+        }
         lua_State *L = reinterpret_cast<lua_State *>(candidate);
         void *ud = gAPI.luaGetThreadData(L);
         if (isPlausiblePtr(reinterpret_cast<uintptr_t>(ud))) {
+            return L;
+        }
+        uintptr_t gPtr = *reinterpret_cast<const uintptr_t *>(rawObj + off->luaStateGlobal);
+        if (isPlausiblePtr(gPtr)) {
             return L;
         }
     }
@@ -410,12 +463,6 @@ static void *resolveDataModelFromScriptContext(void *sc) {
     if (!sc || !gAPI.off) {
         return nullptr;
     }
-    if (gAPI.off->scriptContextOwner != 0) {
-        uintptr_t owner = *reinterpret_cast<const uintptr_t *>(reinterpret_cast<const uint8_t *>(sc) + gAPI.off->scriptContextOwner);
-        if (isPlausiblePtr(owner)) {
-            return reinterpret_cast<void *>(owner);
-        }
-    }
     void *cur = sc;
     for (int depth = 0; depth < 16; depth++) {
         uintptr_t parent = *reinterpret_cast<const uintptr_t *>(reinterpret_cast<const uint8_t *>(cur) + gAPI.off->scriptContextParent);
@@ -424,10 +471,26 @@ static void *resolveDataModelFromScriptContext(void *sc) {
         }
         cur = reinterpret_cast<void *>(parent);
     }
-    return cur != sc ? cur : nullptr;
+    if (cur != sc) {
+        uintptr_t instOff = gAPI.off->dataModelInstanceOffset ? gAPI.off->dataModelInstanceOffset : 0x1F0;
+        uintptr_t dmBase = reinterpret_cast<uintptr_t>(cur) - instOff;
+        if (isPlausiblePtr(dmBase)) {
+            int32_t t = *reinterpret_cast<const int32_t *>(reinterpret_cast<const uint8_t *>(dmBase) + gAPI.off->dataModelType);
+            if (t >= 0 && t <= 5) {
+                return reinterpret_cast<void *>(dmBase);
+            }
+        }
+    }
+    if (gAPI.off->scriptContextOwner != 0) {
+        uintptr_t owner = *reinterpret_cast<const uintptr_t *>(reinterpret_cast<const uint8_t *>(sc) + gAPI.off->scriptContextOwner);
+        if (isPlausiblePtr(owner)) {
+            return reinterpret_cast<void *>(owner);
+        }
+    }
+    return nullptr;
 }
 
-static bool isUGCGameJob(void *job, int32_t *outType = nullptr) {
+static bool isUGCGameJob(void *job, int32_t *outType = nullptr, int32_t *outSubType = nullptr) {
     if (!job || !gAPI.off) {
         return false;
     }
@@ -445,17 +508,24 @@ static bool isUGCGameJob(void *job, int32_t *outType = nullptr) {
                (*reinterpret_cast<const uint8_t *>(reinterpret_cast<const uint8_t *>(job) + gAPI.off->whsjIsNonLuaApp) != 0);
     }
     int32_t dmType = -1;
+    int32_t subType = -1;
     if (gAPI.off->dataModelType != 0) {
         dmType = *reinterpret_cast<const int32_t *>(reinterpret_cast<const uint8_t *>(dm) + gAPI.off->dataModelType);
+    }
+    if (gAPI.off->dataModelSubType != 0) {
+        subType = *reinterpret_cast<const int32_t *>(reinterpret_cast<const uint8_t *>(dm) + gAPI.off->dataModelSubType);
     }
     if (outType) {
         *outType = dmType;
     }
-    if (dmType == 4) {
-        return false;
+    if (outSubType) {
+        *outSubType = subType;
     }
     if (dmType == 0) {
         return true;
+    }
+    if (dmType == 4) {
+        return subType == 1;
     }
     if (gAPI.off->whsjIsNonLuaApp != 0) {
         return *reinterpret_cast<const uint8_t *>(reinterpret_cast<const uint8_t *>(job) + gAPI.off->whsjIsNonLuaApp) != 0;
@@ -498,17 +568,31 @@ static bool isJobInTaskSchedulerLocked(void *targetJob) {
 static void *findWaitingHybridScriptsJob() {
     const VersionOffsets *off = gAPI.off;
     if (!off) {
+        gLastAttachDiag = @"off=nil";
         return nullptr;
     }
     uintptr_t tsSlot = static_cast<uintptr_t>(gAPI.slide) + off->taskSchedulerPtr;
     void *ts = *reinterpret_cast<void **>(tsSlot);
     if (!isPlausiblePtr(reinterpret_cast<uintptr_t>(ts))) {
+        gLastAttachDiag = [NSString stringWithFormat:@"ver=%s slide=0x%lx ts=0x%lx invalid",
+                           off->shortVersion, (long)gAPI.slide, (unsigned long)ts];
         return nullptr;
     }
 
     uintptr_t targetVtable = static_cast<uintptr_t>(gAPI.slide) + off->whsjVtable;
     void *bestType0Job = nullptr;
     void *bestOtherUGCJob = nullptr;
+    size_t jobCount = 0;
+    size_t whsjHits = 0;
+    size_t whsjNameHits = 0;
+    size_t decodeFail = 0;
+    size_t dm4Rejected = 0;
+    uintptr_t sampleJobVt = 0;
+    uintptr_t sampleSc = 0;
+    int32_t sampleDmType = -99;
+    int32_t sampleSubType = -99;
+    std::string subTypesStr;
+    std::string sampleNames;
 
     MutexGuardLayout guard{};
     void *mtx = reinterpret_cast<uint8_t *>(ts) + off->taskSchedulerMutex;
@@ -518,24 +602,50 @@ static void *findWaitingHybridScriptsJob() {
     uintptr_t beginAddr = vec[0];
     uintptr_t endAddr = vec[1];
     if (isPlausiblePtr(beginAddr) && endAddr > beginAddr && (endAddr - beginAddr) <= 0x100000) {
-        size_t count = (endAddr - beginAddr) / 16;
+        jobCount = (endAddr - beginAddr) / 16;
         uintptr_t *entries = reinterpret_cast<uintptr_t *>(beginAddr);
-        for (size_t i = 0; i < count; i++) {
+        for (size_t i = 0; i < jobCount; i++) {
             uintptr_t jobAddr = entries[i * 2];
             if (!isPlausiblePtr(jobAddr)) {
                 continue;
             }
             uintptr_t vt = *reinterpret_cast<uintptr_t *>(jobAddr);
-            if (vt != targetVtable &&
-                !(gHookedJob && reinterpret_cast<void *>(jobAddr) == gHookedJob)) {
+            if (!sampleJobVt) {
+                sampleJobVt = vt;
+            }
+            std::string jname = readJobName(jobAddr);
+            if (i < 4 && !jname.empty()) {
+                if (!sampleNames.empty()) sampleNames += ",";
+                sampleNames += jname;
+            }
+            bool vtMatch = (vt == targetVtable) || (gHookedJob && reinterpret_cast<void *>(jobAddr) == gHookedJob);
+            bool nameMatch = (jname == "WaitingHybridScriptsJob");
+            if (!vtMatch && !nameMatch) {
                 continue;
             }
+            if (vtMatch) whsjHits++;
+            if (nameMatch) whsjNameHits++;
             void *candidate = reinterpret_cast<void *>(jobAddr);
+            uintptr_t scAddr = *reinterpret_cast<const uintptr_t *>(reinterpret_cast<const uint8_t *>(candidate) + off->whsjScriptContext);
+            if (!sampleSc) sampleSc = scAddr;
             int32_t dmType = -1;
-            if (!isUGCGameJob(candidate, &dmType)) {
+            int32_t subType = -1;
+            if (!isUGCGameJob(candidate, &dmType, &subType)) {
+                if (isPlausiblePtr(scAddr) && !decodeGlobalState(reinterpret_cast<void *>(scAddr))) {
+                    decodeFail++;
+                }
+                if (dmType == 4) {
+                    dm4Rejected++;
+                }
+                sampleDmType = dmType;
+                sampleSubType = subType;
+                if (!subTypesStr.empty()) subTypesStr += ",";
+                subTypesStr += std::to_string(dmType) + ":" + std::to_string(subType);
                 continue;
             }
-            if (dmType == 0) {
+            sampleDmType = dmType;
+            sampleSubType = subType;
+            if (dmType == 0 || (dmType == 4 && subType == 1)) {
                 bestType0Job = candidate;
             } else {
                 bestOtherUGCJob = candidate;
@@ -544,7 +654,18 @@ static void *findWaitingHybridScriptsJob() {
     }
 
     gAPI.mutexUnlock(&guard);
-    return bestType0Job ? bestType0Job : bestOtherUGCJob;
+    void *result = bestType0Job ? bestType0Job : bestOtherUGCJob;
+    if (!result) {
+        gLastAttachDiag = [NSString stringWithFormat:@"ver=%s slide=0x%lx ts=0x%lx vec=[0x%lx..0x%lx] jobs=%zu vtHits=%zu nameHits=%zu sc=0x%lx decFail=%zu dm4=%zu dmType=%d sub=%d subs=[%s] sampVt=0x%lx names=[%s]",
+                           off->shortVersion, (long)gAPI.slide, (unsigned long)ts,
+                           (unsigned long)beginAddr, (unsigned long)endAddr,
+                           jobCount, whsjHits, whsjNameHits, (unsigned long)sampleSc,
+                           decodeFail, dm4Rejected, (int)sampleDmType, (int)sampleSubType,
+                           subTypesStr.c_str(),
+                           (unsigned long)(sampleJobVt ? (sampleJobVt - gAPI.slide) : 0),
+                           sampleNames.c_str()];
+    }
+    return result;
 }
 
 static void executeOneOnVMThread(lua_State *baseState, NSString *source) {
@@ -738,6 +859,10 @@ static bool attachLocked() {
         return false;
     }
 
+    gScriptContext = sc;
+    gGlobalState = L;
+    gAttached = true;
+
     if (curVt != &gCloneVtableStorage[kVtablePrefixSlots]) {
         memcpy(gCloneVtableStorage,
                curVt - kVtablePrefixSlots,
@@ -745,13 +870,12 @@ static bool attachLocked() {
         gOrigVtable = curVt;
         gOrigStep = reinterpret_cast<FnWHSJStep>(curVt[kWHSJStepSlot]);
         gCloneVtableStorage[kVtablePrefixSlots + kWHSJStepSlot] = reinterpret_cast<void *>(&hook_whsj_step);
-        *vtSlot = &gCloneVtableStorage[kVtablePrefixSlots];
         gHookedJob = job;
+        __atomic_thread_fence(__ATOMIC_RELEASE);
+        *vtSlot = &gCloneVtableStorage[kVtablePrefixSlots];
+        [ModMenuManager appendLog:[NSString stringWithFormat:@"WHSJ hooked job=0x%lx sc=0x%lx L=0x%lx",
+                                   (unsigned long)job, (unsigned long)sc, (unsigned long)L]];
     }
-
-    gScriptContext = sc;
-    gGlobalState = L;
-    gAttached = true;
     return true;
 }
 
@@ -780,7 +904,7 @@ static void schedulePendingAttachRetry(NSInteger remaining) {
         if (!attached && hasPending && remaining > 0 && inGame) {
             schedulePendingAttachRetry(remaining - 1);
         } else if (!attached && hasPending) {
-            [ModMenuManager appendLog:@"Execute failed: game session ended before VM attached"];
+            [ModMenuManager appendLog:[NSString stringWithFormat:@"Execute failed: VM not attached (%@)", gLastAttachDiag ?: @"session ended"]];
         }
     });
 }
@@ -851,6 +975,11 @@ static void schedulePendingAttachRetry(NSInteger remaining) {
         schedulePendingAttachRetry(40);
     }
     return YES;
+}
+
+- (nullable NSString *)lastAttachDiagnostic {
+    ScopedUnfairLock lock(&gBridgeLock);
+    return gLastAttachDiag;
 }
 
 @end

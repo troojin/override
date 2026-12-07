@@ -22,6 +22,8 @@ struct VersionOffsets {
     uintptr_t scriptContextOwner;
     uintptr_t scriptContextThreadMap;
     uintptr_t dataModelType;
+    uintptr_t dataModelSubType;
+    uintptr_t dataModelInstanceOffset;
     uintptr_t scriptWeakThreadRef;
     bool stateUsesXor;
     uintptr_t getSingleSurfaceApp;
@@ -217,6 +219,8 @@ static constexpr VersionOffsets kOffsets2748 = {
     0xF8,
     0x738,
     0x520,
+    0x900,
+    0x1F0,
     0x140,
     true,
     0x138DB4,
@@ -300,8 +304,8 @@ static constexpr VersionOffsets kOffsets2748 = {
     0x181EAC4,
     0x181EC6C,
     0x181F028,
-    0x181F1C8,
-    0x181F330,
+    0x181F144,
+    0x0,
     0x181F3D4,
     0x181F52C,
     0x181F940,
@@ -412,6 +416,8 @@ static constexpr VersionOffsets kOffsets2747 = {
     0xF8,
     0x0,
     0x520,
+    0x900,
+    0x1F0,
     0x140,
     false,
     0x0,

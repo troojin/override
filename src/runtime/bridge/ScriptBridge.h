@@ -10,6 +10,7 @@ NS_ASSUME_NONNULL_BEGIN
 - (BOOL)isAttached;
 - (BOOL)isInGameSession;
 - (BOOL)executeSource:(NSString *)source error:(NSString * _Nullable * _Nullable)errorOut;
+- (nullable NSString *)lastAttachDiagnostic;
 
 @end
 

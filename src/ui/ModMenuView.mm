@@ -19,6 +19,15 @@ static NSMutableArray<NSString *> *ovrLogBuffer(void) {
     return buf;
 }
 
+static NSMutableArray<NSString *> *ovrRobloxLogBuffer(void) {
+    static NSMutableArray<NSString *> *buf = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        buf = [NSMutableArray array];
+    });
+    return buf;
+}
+
 static NSString *ovrTimestampString(void) {
     static NSDateFormatter *fmt = nil;
     static dispatch_once_t onceToken;
@@ -178,6 +187,7 @@ static NSAttributedString *highlightLuaSource(NSString *src, BOOL enabled, CGFlo
 @property (nonatomic, strong) NSDictionary *viewingScript;
 
 @property (nonatomic, strong) UITextView *logsTextView;
+@property (nonatomic, strong) UISegmentedControl *logsSegment;
 
 - (void)showMenuAnimated;
 - (void)hideToLogo;
@@ -911,6 +921,23 @@ static NSAttributedString *highlightLuaSource(NSString *src, BOOL enabled, CGFlo
     top.translatesAutoresizingMaskIntoConstraints = NO;
     [box addSubview:top];
 
+    UISegmentedControl *seg = [[UISegmentedControl alloc] initWithItems:@[@"Override", @"Roblox"]];
+    seg.selectedSegmentIndex = 0;
+    seg.backgroundColor = ovrPanelBg();
+    seg.selectedSegmentTintColor = ovrPurpleColor();
+    [seg setTitleTextAttributes:@{
+        NSForegroundColorAttributeName: ovrGrayColor(),
+        NSFontAttributeName: [UIFont systemFontOfSize:12 weight:UIFontWeightMedium]
+    } forState:UIControlStateNormal];
+    [seg setTitleTextAttributes:@{
+        NSForegroundColorAttributeName: ovrWhiteColor(),
+        NSFontAttributeName: [UIFont systemFontOfSize:12 weight:UIFontWeightSemibold]
+    } forState:UIControlStateSelected];
+    [seg addTarget:self action:@selector(logsSourceChanged:) forControlEvents:UIControlEventValueChanged];
+    seg.translatesAutoresizingMaskIntoConstraints = NO;
+    [box addSubview:seg];
+    self.logsSegment = seg;
+
     UITextView *tv = [[UITextView alloc] init];
     tv.backgroundColor = ovrPanelBg();
     tv.textColor = [UIColor colorWithRed:0.78 green:0.82 blue:0.88 alpha:1.0];
@@ -929,7 +956,11 @@ static NSAttributedString *highlightLuaSource(NSString *src, BOOL enabled, CGFlo
         [top.topAnchor constraintEqualToAnchor:box.topAnchor constant:14],
         [top.leadingAnchor constraintEqualToAnchor:box.leadingAnchor constant:14],
         [top.trailingAnchor constraintEqualToAnchor:box.trailingAnchor constant:-14],
-        [tv.topAnchor constraintEqualToAnchor:top.bottomAnchor constant:10],
+        [seg.topAnchor constraintEqualToAnchor:top.bottomAnchor constant:10],
+        [seg.leadingAnchor constraintEqualToAnchor:box.leadingAnchor constant:14],
+        [seg.trailingAnchor constraintEqualToAnchor:box.trailingAnchor constant:-14],
+        [seg.heightAnchor constraintEqualToConstant:30],
+        [tv.topAnchor constraintEqualToAnchor:seg.bottomAnchor constant:10],
         [tv.leadingAnchor constraintEqualToAnchor:box.leadingAnchor constant:14],
         [tv.trailingAnchor constraintEqualToAnchor:box.trailingAnchor constant:-14],
         [tv.bottomAnchor constraintEqualToAnchor:box.bottomAnchor constant:-14]
@@ -938,16 +969,23 @@ static NSAttributedString *highlightLuaSource(NSString *src, BOOL enabled, CGFlo
     return page;
 }
 
+- (void)logsSourceChanged:(UISegmentedControl *)sender {
+    (void)sender;
+    [self refreshLogsView];
+}
+
 - (void)refreshLogsView {
     if (!self.logsTextView) {
         return;
     }
+    BOOL isRoblox = self.logsSegment && self.logsSegment.selectedSegmentIndex == 1;
+    NSMutableArray<NSString *> *targetBuf = isRoblox ? ovrRobloxLogBuffer() : ovrLogBuffer();
     NSArray<NSString *> *lines = nil;
-    @synchronized (ovrLogBuffer()) {
-        lines = [ovrLogBuffer() copy];
+    @synchronized (targetBuf) {
+        lines = [targetBuf copy];
     }
     if (lines.count == 0) {
-        self.logsTextView.text = @"No logs yet.";
+        self.logsTextView.text = isRoblox ? @"No Roblox logs yet." : @"No logs yet.";
         return;
     }
     self.logsTextView.text = [lines componentsJoinedByString:@"\n"];
@@ -963,8 +1001,10 @@ static NSAttributedString *highlightLuaSource(NSString *src, BOOL enabled, CGFlo
 }
 
 - (void)clearLogs {
-    @synchronized (ovrLogBuffer()) {
-        [ovrLogBuffer() removeAllObjects];
+    BOOL isRoblox = self.logsSegment && self.logsSegment.selectedSegmentIndex == 1;
+    NSMutableArray<NSString *> *targetBuf = isRoblox ? ovrRobloxLogBuffer() : ovrLogBuffer();
+    @synchronized (targetBuf) {
+        [targetBuf removeAllObjects];
     }
     [self refreshLogsView];
     [self showToast:@"Cleared logs"];
@@ -2379,6 +2419,24 @@ static void (^_onRunHandler)(NSString *) = nil;
         [ovrLogBuffer() addObject:line];
         if (ovrLogBuffer().count > 400) {
             [ovrLogBuffer() removeObjectAtIndex:0];
+        }
+    }
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (_menuVC) {
+            [_menuVC refreshLogsView];
+        }
+    });
+}
+
++ (void)appendRobloxLog:(NSString *)message {
+    if (!message || message.length == 0) {
+        return;
+    }
+    NSString *line = [NSString stringWithFormat:@"[%@] %@", ovrTimestampString(), message];
+    @synchronized (ovrRobloxLogBuffer()) {
+        [ovrRobloxLogBuffer() addObject:line];
+        if (ovrRobloxLogBuffer().count > 400) {
+            [ovrRobloxLogBuffer() removeObjectAtIndex:0];
         }
     }
     dispatch_async(dispatch_get_main_queue(), ^{

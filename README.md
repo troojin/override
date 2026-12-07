@@ -9,7 +9,10 @@ Native iOS `UIKit` overlay tweak (`ModMenu.dylib`) built with LLVM for `arm64`, 
 - `src/hooks/` — [Hooks.h](src/hooks/Hooks.h), [Hooks.mm](src/hooks/Hooks.mm)
 - `src/fs/` — [VirtualFS.h](src/fs/VirtualFS.h), [VirtualFS.mm](src/fs/VirtualFS.mm)
 - `src/menu/` — [OverrideMenu.h](src/menu/OverrideMenu.h), [OverrideMenu.mm](src/menu/OverrideMenu.mm)
-- `src/runtime/` — `OverrideEnv*`, `OverrideLuaAPI.h`, `OverrideNetworking.*`, `ScriptBridge.*`
+- `src/runtime/`
+  - `bridge/` — `OverrideLuaAPI.h`, `ScriptBridge.h`, `ScriptBridge.mm`
+  - `env/` — `OverrideEnvAPI.h`, `OverrideEnvInternal.h`, `OverrideEnvAPI.mm`, `OverrideEnvLib.mm`, `OverrideEnvRoblox.mm`
+  - `network/` — `OverrideNetworking.h`, `OverrideNetworking.mm`
 - `src/ui/` — [ModMenuView.h](src/ui/ModMenuView.h), [ModMenuView.mm](src/ui/ModMenuView.mm)
 - `preview/` — [override-preview.html](preview/override-preview.html)
 - `tools/` — [offsets.py](tools/offsets.py)

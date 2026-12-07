@@ -7,7 +7,6 @@ $clang = "C:\Program Files\LLVM\bin\clang++.exe"
 $ar = "C:\Program Files\LLVM\bin\llvm-ar.exe"
 $sdk = "$root\toolchain\sdks\iPhoneOS16.5.sdk"
 $inc = "$root\toolchain\include"
-$tbd = "$root\toolchain\lib\CydiaSubstrate.tbd"
 
 $luauRoot = "$root\third_party\luau"
 $luauBuild = "$luauRoot\build"
@@ -89,16 +88,15 @@ if (-not (Test-Path $luauLib)) {
   "$root\src\Tweak.mm" `
   "$root\src\hooks\Hooks.mm" `
   "$root\src\fs\VirtualFS.mm" `
-  "$root\src\runtime\OverrideNetworking.mm" `
-  "$root\src\runtime\OverrideEnvAPI.mm" `
-  "$root\src\runtime\OverrideEnvLib.mm" `
-  "$root\src\runtime\OverrideEnvRoblox.mm" `
-  "$root\src\runtime\ScriptBridge.mm" `
+  "$root\src\runtime\network\OverrideNetworking.mm" `
+  "$root\src\runtime\env\OverrideEnvAPI.mm" `
+  "$root\src\runtime\env\OverrideEnvLib.mm" `
+  "$root\src\runtime\env\OverrideEnvRoblox.mm" `
+  "$root\src\runtime\bridge\ScriptBridge.mm" `
   "$root\src\menu\OverrideMenu.mm" `
   "$root\src\ui\ModMenuView.mm" `
   -x none `
   $luauLib `
-  $tbd `
   -o "$root\ModMenu.dylib"
 
 if ($LASTEXITCODE -ne 0) {

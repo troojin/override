@@ -33,7 +33,6 @@ def inject_ipa(ipa_path, dylib_path, substrate_framework, output_path):
         dst_substrate = os.path.join(frameworks_dir, "CydiaSubstrate.framework")
         if os.path.exists(dst_substrate):
             shutil.rmtree(dst_substrate)
-        shutil.copytree(substrate_framework, dst_substrate)
 
         fat = lief.MachO.parse(exe_path)
         if fat is None:

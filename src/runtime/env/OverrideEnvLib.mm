@@ -1,14 +1,13 @@
-#include "runtime/OverrideEnvInternal.h"
+#include "runtime/env/OverrideEnvInternal.h"
 
 #import <CommonCrypto/CommonCryptor.h>
 #import <CommonCrypto/CommonDigest.h>
 #import <CommonCrypto/CommonHMAC.h>
 #import <Foundation/Foundation.h>
 #import <Security/Security.h>
-#import "substrate.h"
 
 #include "fs/VirtualFS.h"
-#include "runtime/OverrideNetworking.h"
+#include "runtime/network/OverrideNetworking.h"
 
 #include <ctype.h>
 #include <os/lock.h>
@@ -24,28 +23,6 @@ namespace {
 static os_unfair_lock gWsLock = OS_UNFAIR_LOCK_INIT;
 static os_unfair_lock gAssetLock = OS_UNFAIR_LOCK_INIT;
 static std::unordered_map<std::string, std::string> gCustomAssetMap;
-static bool gContentHookInstalled = false;
-
-using FnContentIdResolve = std::string (*)(const std::string *contentId);
-static FnContentIdResolve gOrigContentIdResolve = nullptr;
-
-static std::string hook_contentIdResolve(const std::string *contentId) {
-    if (contentId) {
-        static const char kPrefix[] = "rbxasset://override_custom/";
-        constexpr size_t kPrefixLen = sizeof(kPrefix) - 1;
-        if (contentId->size() > kPrefixLen && contentId->compare(0, kPrefixLen, kPrefix) == 0) {
-            std::string rel = contentId->substr(kPrefixLen);
-            os_unfair_lock_lock(&gAssetLock);
-            auto it = gCustomAssetMap.find(rel);
-            std::string found = (it != gCustomAssetMap.end()) ? it->second : std::string();
-            os_unfair_lock_unlock(&gAssetLock);
-            if (!found.empty()) {
-                return found;
-            }
-        }
-    }
-    return gOrigContentIdResolve ? gOrigContentIdResolve(contentId) : std::string();
-}
 
 static std::string base64EncodeBytes(const uint8_t *data, size_t len) {
     NSData *nsData = [NSData dataWithBytes:data length:len];
@@ -1141,13 +1118,6 @@ void envRegisterFilesystemAndNetworkLibs(lua_State *L, int envIdx) {
 }
 
 void envInstallEngineHooks(void) {
-    if (!gContentHookInstalled && gEnvLua.offsets && gEnvLua.offsets->contentIdResolvePath != 0) {
-        void *target = reinterpret_cast<void *>(envAtRva(gEnvLua.offsets->contentIdResolvePath));
-        if (target) {
-            MSHookFunction(target, reinterpret_cast<void *>(hook_contentIdResolve), reinterpret_cast<void **>(&gOrigContentIdResolve));
-            gContentHookInstalled = true;
-        }
-    }
 }
 
 void envPumpWebSocketQueue(lua_State *L) {

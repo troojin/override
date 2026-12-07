@@ -2,12 +2,14 @@
 #import "menu/OverrideMenu.h"
 #import "ui/ModMenuView.h"
 #import "fs/VirtualFS.h"
-#import "runtime/ScriptBridge.h"
+#import "runtime/bridge/ScriptBridge.h"
 
 @implementation OverrideMenu
 
 static BOOL _sessionActive = NO;
 static BOOL _autoexecRan = NO;
+static NSUInteger _attachGen = 0;
+static NSUInteger _endGen = 0;
 
 + (void)runAutoexecIfNeeded {
     if (!_sessionActive || _autoexecRan) {
@@ -30,8 +32,8 @@ static BOOL _autoexecRan = NO;
     }
 }
 
-+ (void)attemptAttachWithRetries:(NSInteger)remaining {
-    if (!_sessionActive) {
++ (void)attemptAttachWithRetries:(NSInteger)remaining generation:(NSUInteger)gen {
+    if (!_sessionActive || gen != _attachGen) {
         return;
     }
     OverrideScriptBridge *bridge = [OverrideScriptBridge shared];
@@ -41,11 +43,12 @@ static BOOL _autoexecRan = NO;
         return;
     }
     if (remaining <= 0) {
-        [ModMenuManager appendLog:@"VM attach timed out — will retry on Execute"];
+        NSString *diag = [bridge lastAttachDiagnostic];
+        [ModMenuManager appendLog:[NSString stringWithFormat:@"VM attach timed out (%@)", diag ?: @"no diag"]];
         return;
     }
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-        [self attemptAttachWithRetries:remaining - 1];
+        [self attemptAttachWithRetries:remaining - 1 generation:gen];
     });
 }
 
@@ -58,10 +61,18 @@ static BOOL _autoexecRan = NO;
             [ModMenuManager showToast:@"Empty script"];
             return;
         }
+        OverrideScriptBridge *bridge = [OverrideScriptBridge shared];
+        BOOL alreadyAttached = [bridge isAttached];
         NSString *err = nil;
-        if ([[OverrideScriptBridge shared] executeSource:source error:&err]) {
-            [ModMenuManager appendLog:[NSString stringWithFormat:@"Queued script (%lu bytes)", (unsigned long)source.length]];
-            [ModMenuManager showToast:@"Executed"];
+        if ([bridge executeSource:source error:&err]) {
+            if (alreadyAttached) {
+                [ModMenuManager appendLog:[NSString stringWithFormat:@"Queued script (%lu bytes)", (unsigned long)source.length]];
+                [ModMenuManager showToast:@"Executed"];
+            } else {
+                NSString *diag = [bridge lastAttachDiagnostic];
+                [ModMenuManager appendLog:[NSString stringWithFormat:@"Queued script (%lu bytes) — VM attaching (%@)", (unsigned long)source.length, diag ?: @"retrying"]];
+                [ModMenuManager showToast:@"Queued (attaching VM)"];
+            }
         } else {
             [ModMenuManager appendLog:[NSString stringWithFormat:@"Execute failed (%lu bytes): %@", (unsigned long)source.length, err ?: @"unknown error"]];
             [ModMenuManager showToast:(err ?: @"Execute failed")];
@@ -71,32 +82,56 @@ static BOOL _autoexecRan = NO;
 
 + (void)onSessionStarted {
     dispatch_async(dispatch_get_main_queue(), ^{
+        _endGen++;
         if (_sessionActive) {
             if (![[OverrideScriptBridge shared] isAttached]) {
-                [self attemptAttachWithRetries:20];
+                _attachGen++;
+                [self attemptAttachWithRetries:30 generation:_attachGen];
             }
             return;
         }
         _sessionActive = YES;
         _autoexecRan = NO;
+        _attachGen++;
         [ModMenuManager appendLog:@"Game session started (menu attached)"];
-        [self attemptAttachWithRetries:60];
+        [self attemptAttachWithRetries:60 generation:_attachGen];
+    });
+}
+
++ (void)finishSessionEnded {
+    _sessionActive = NO;
+    _autoexecRan = NO;
+    _attachGen++;
+    [[OverrideScriptBridge shared] detach];
+    [ModMenuManager appendLog:@"Game session ended (menu detached)"];
+    [ModMenuManager unloadMenu];
+}
+
++ (void)scheduleSessionEndCheck:(NSInteger)remaining generation:(NSUInteger)gen {
+    if (gen != _endGen) {
+        return;
+    }
+    if (![[OverrideScriptBridge shared] isInGameSession]) {
+        [self finishSessionEnded];
+        return;
+    }
+    if (remaining <= 0) {
+        return;
+    }
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.25 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        [self scheduleSessionEndCheck:remaining - 1 generation:gen];
     });
 }
 
 + (void)onSessionEnded {
     dispatch_async(dispatch_get_main_queue(), ^{
-        if ([[OverrideScriptBridge shared] isInGameSession]) {
-            if (![[OverrideScriptBridge shared] isAttached]) {
-                [self attemptAttachWithRetries:20];
-            }
+        _endGen++;
+        NSUInteger gen = _endGen;
+        if (![[OverrideScriptBridge shared] isInGameSession]) {
+            [self finishSessionEnded];
             return;
         }
-        _sessionActive = NO;
-        _autoexecRan = NO;
-        [[OverrideScriptBridge shared] detach];
-        [ModMenuManager appendLog:@"Game session ended (menu detached)"];
-        [ModMenuManager unloadMenu];
+        [self scheduleSessionEndCheck:16 generation:gen];
     });
 }
 

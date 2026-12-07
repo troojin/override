@@ -6,7 +6,7 @@
 #include <string>
 
 #include "config/Offsets.h"
-#include "runtime/OverrideLuaAPI.h"
+#include "runtime/bridge/OverrideLuaAPI.h"
 
 static constexpr uint64_t OVERRIDE_EXECUTOR_CAP_BIT = 1ULL << 63;
 static constexpr uint64_t OVERRIDE_FULL_CAPS = 0xFFFFFFFFFFFFFFFFULL;
@@ -60,6 +60,7 @@ void envRegisterFilesystemAndNetworkLibs(lua_State *L, int envIdx);
 void envRegisterRobloxAndDrawingLibs(lua_State *L, int envIdx);
 
 void envInstallEngineHooks(void);
+void envEnsureLazyLuaHooks(lua_State *L);
 void envPumpNetworkingAndDrawingFrame(lua_State *L);
 void envResetLibState(void);
 void envResetRobloxAndDrawingState(void);
