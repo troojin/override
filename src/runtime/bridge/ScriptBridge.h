@@ -2,7 +2,7 @@
 
 NS_ASSUME_NONNULL_BEGIN
 
-@interface OverrideScriptBridge : NSObject
+@interface AethericScriptBridge : NSObject
 
 + (instancetype)shared;
 - (BOOL)attach;

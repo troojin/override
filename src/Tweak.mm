@@ -1,8 +1,11 @@
 #import "hooks/Hooks.h"
-#import "menu/OverrideMenu.h"
+#import "menu/AethericMenu.h"
+#import "crash/CrashReporter.h"
 
 __attribute__((constructor))
 static void initModMenu(void) {
-    [OverrideMenu configure];
+    [AethericCrashReporter install];
+    [AethericCrashReporter presentPendingCrashAlertIfNeeded];
+    [AethericMenu configure];
     installHooks();
 }

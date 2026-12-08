@@ -63,7 +63,7 @@ if __name__ == "__main__":
     out_ipa = (
         os.path.abspath(sys.argv[2])
         if len(sys.argv) >= 3
-        else os.path.splitext(in_ipa)[0] + "-Override.ipa"
+        else os.path.splitext(in_ipa)[0] + "-Aetheric.ipa"
     )
     dylib = os.path.join(script_dir, "ModMenu.dylib")
     substrate = os.path.join(script_dir, "toolchain", "CydiaSubstrate.framework")

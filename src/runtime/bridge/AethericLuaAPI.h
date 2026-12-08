@@ -4,7 +4,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-namespace OverrideOffsets {
+namespace AethericOffsets {
 struct VersionOffsets;
 }
 
@@ -12,27 +12,27 @@ typedef struct lua_State lua_State;
 typedef int (*lua_CFunction)(lua_State *L);
 typedef int (*lua_Continuation)(lua_State *L, int status);
 
-static constexpr int OVERRIDE_LUA_REGISTRYINDEX = -10000;
-static constexpr int OVERRIDE_LUA_ENVIRONINDEX = -10001;
-static constexpr int OVERRIDE_LUA_GLOBALSINDEX = -10002;
-static constexpr int OVERRIDE_LUA_MULTRET = -1;
+static constexpr int AETHERIC_LUA_REGISTRYINDEX = -10000;
+static constexpr int AETHERIC_LUA_ENVIRONINDEX = -10001;
+static constexpr int AETHERIC_LUA_GLOBALSINDEX = -10002;
+static constexpr int AETHERIC_LUA_MULTRET = -1;
 
-static constexpr int OVERRIDE_LUA_TNONE = -1;
-static constexpr int OVERRIDE_LUA_TNIL = 0;
-static constexpr int OVERRIDE_LUA_TBOOLEAN = 1;
-static constexpr int OVERRIDE_LUA_TLIGHTUSERDATA = 2;
-static constexpr int OVERRIDE_LUA_TNUMBER = 3;
-static constexpr int OVERRIDE_LUA_TVECTOR = 4;
-static constexpr int OVERRIDE_LUA_TSTRING = 5;
-static constexpr int OVERRIDE_LUA_TTABLE = 6;
-static constexpr int OVERRIDE_LUA_TFUNCTION = 7;
-static constexpr int OVERRIDE_LUA_TUSERDATA = 8;
-static constexpr int OVERRIDE_LUA_TTHREAD = 9;
-static constexpr int OVERRIDE_LUA_TBUFFER = 10;
+static constexpr int AETHERIC_LUA_TNONE = -1;
+static constexpr int AETHERIC_LUA_TNIL = 0;
+static constexpr int AETHERIC_LUA_TBOOLEAN = 1;
+static constexpr int AETHERIC_LUA_TLIGHTUSERDATA = 2;
+static constexpr int AETHERIC_LUA_TNUMBER = 3;
+static constexpr int AETHERIC_LUA_TVECTOR = 4;
+static constexpr int AETHERIC_LUA_TSTRING = 5;
+static constexpr int AETHERIC_LUA_TTABLE = 6;
+static constexpr int AETHERIC_LUA_TFUNCTION = 7;
+static constexpr int AETHERIC_LUA_TUSERDATA = 8;
+static constexpr int AETHERIC_LUA_TTHREAD = 9;
+static constexpr int AETHERIC_LUA_TBUFFER = 10;
 
-typedef struct OverrideLuaAPI {
+typedef struct AethericLuaAPI {
     intptr_t slide;
-    const OverrideOffsets::VersionOffsets *offsets;
+    const AethericOffsets::VersionOffsets *offsets;
     lua_State *base_state;
     void *script_context;
     void *(*toobject)(lua_State *L, int idx);
@@ -116,4 +116,4 @@ typedef struct OverrideLuaAPI {
     uint64_t (*get_capabilities)(lua_State *L);
     void (*set_capabilities)(lua_State *L, uint64_t caps);
     void (*log_message)(const char *msg);
-} OverrideLuaAPI;
+} AethericLuaAPI;

@@ -3,7 +3,7 @@
 #include <stdint.h>
 #include <string.h>
 
-namespace OverrideOffsets {
+namespace AethericOffsets {
 
 struct VersionOffsets {
     const char * shortVersion;
@@ -100,6 +100,8 @@ struct VersionOffsets {
     uintptr_t luaDCallYield;
     uintptr_t luaDPcall;
     uintptr_t luaFCall;
+    uintptr_t luaFNewProto;
+    uintptr_t luaMNew;
     uintptr_t luaGetThreadData;
     uintptr_t luaSetThreadData;
     uintptr_t luaNext;
@@ -297,6 +299,8 @@ static constexpr VersionOffsets kOffsets2748 = {
     0x182A4E4,
     0x182AFE4,
     0x181DE10,
+    0x182B494,
+    0x1831B6C,
     0x181E234,
     0x181E23C,
     0x181E4B8,
@@ -306,7 +310,7 @@ static constexpr VersionOffsets kOffsets2748 = {
     0x181F028,
     0x181F144,
     0x0,
-    0x181F3D4,
+    0x181C1F8,
     0x181F52C,
     0x181F940,
     0x1829774,
@@ -363,10 +367,10 @@ static constexpr VersionOffsets kOffsets2748 = {
     0x18,
     0x20,
     0x10,
-    0x18,
+    0x40,
     0x20,
     0x28,
-    0x40,
+    0x18,
     0x48,
     0x50,
     0x70,
@@ -494,6 +498,8 @@ static constexpr VersionOffsets kOffsets2747 = {
     0x0,
     0x0,
     0x0,
+    0x0,
+    0x0,
     0xCFFCF8,
     0x0,
     0x0,
@@ -560,10 +566,10 @@ static constexpr VersionOffsets kOffsets2747 = {
     0x18,
     0x20,
     0x10,
-    0x18,
+    0x40,
     0x20,
     0x28,
-    0x40,
+    0x18,
     0x48,
     0x50,
     0x70,

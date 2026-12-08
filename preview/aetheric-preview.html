@@ -3,7 +3,7 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-<title>Override</title>
+<title>Aetheric</title>
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500&display=swap" rel="stylesheet">
@@ -276,12 +276,23 @@
   .seg { display: flex; background: var(--panel); border: 1px solid var(--border); border-radius: 0.5rem; padding: 2px; flex: none; }
   .seg button { background: none; border: none; color: var(--gray); padding: 0.35rem 0.75rem; border-radius: 0.375rem; font-size: 0.8rem; cursor: pointer; }
   .seg button.on { background: var(--purple); color: #fff; }
+  .seg-full { width: 100%; }
+  .seg-full button { flex: 1; font-size: 0.78rem; font-weight: 600; }
+  .logs-out { flex: 1; background: var(--panel); border: 1px solid var(--border); border-radius: 0.65rem; padding: 0.75rem; font: 400 0.75rem/1.45 ui-monospace, Menlo, Consolas, monospace; overflow: auto; white-space: pre-wrap; word-break: break-word; }
+  .log-ts { color: var(--gray); }
+  .log-good { color: #5ce08f; }
+  .log-sys { color: #6bb8ff; }
+  .log-bad { color: #f56166; }
   .switch { position: relative; width: 2.75rem; height: 1.625rem; flex: none; }
   .switch input { opacity: 0; position: absolute; inset: 0; cursor: pointer; z-index: 1; }
   .switch span { position: absolute; inset: 0; background: var(--border); border-radius: 1rem; transition: background 0.2s; }
   .switch span::after { content: ""; position: absolute; left: 0.18rem; top: 0.18rem; width: 1.25rem; height: 1.25rem; border-radius: 50%; background: var(--white); transition: transform 0.2s cubic-bezier(0.22, 1, 0.36, 1); }
   .switch input:checked + span { background: var(--purple); }
   .switch input:checked + span::after { transform: translateX(1.12rem); }
+  .brand { display: flex; align-items: center; gap: 0.6rem; padding: 0.45rem 0.75rem 0.55rem; font-size: 0.92rem; font-weight: 700; color: var(--white); letter-spacing: 0.02em; }
+  .brand i { width: 8px; height: 8px; border-radius: 50%; background: var(--purple); flex: none; }
+  .compact .brand { justify-content: center; padding: 0.45rem 0; }
+  .compact .brand span { display: none; }
 </style>
 </head>
 <body>
@@ -338,7 +349,8 @@ print("Hello world")</textarea></div>
             <button class="icon-btn" id="logs-copy" title="Copy logs"><svg class="i" viewBox="0 0 24 24"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg></button>
             <button class="icon-btn" id="logs-clear" title="Clear logs"><svg class="i" viewBox="0 0 24 24"><path d="M3 6h18M8 6V4h8v2M6 6l1 14h10l1-14"/></svg></button>
           </div>
-          <textarea class="editor" id="logs-view" readonly style="color:#c7d1e0;font-size:0.75rem">No logs yet.</textarea>
+          <div class="seg seg-full"><button id="logs-tab-ovr" class="on">Aetheric</button><button id="logs-tab-rbx">Roblox</button></div>
+          <div class="logs-out" id="logs-view"></div>
         </div>
       </section>
       <section class="page" id="page-settings">
@@ -356,6 +368,7 @@ print("Hello world")</textarea></div>
     </main>
     <aside class="sidebar">
       <nav>
+        <div class="brand"><i></i><span>Aetheric</span></div>
         <button class="item" data-page="home"><svg class="i" viewBox="0 0 24 24"><path d="M3 11l9-8 9 8"/><path d="M5 10v10h14V10"/></svg><span class="label">Home</span></button>
         <button class="item" data-page="hub"><svg class="i" viewBox="0 0 24 24"><path d="M17.5 19a4.5 4.5 0 1 0-1.4-8.8A6 6 0 0 0 4.6 12 3.5 3.5 0 0 0 6 19z"/></svg><span class="label">Hub</span></button>
         <button class="item active" data-page="executor"><svg class="i" viewBox="0 0 24 24"><polyline points="4 17 10 11 4 5"/><line x1="12" y1="19" x2="20" y2="19"/></svg><span class="label">Executor</span></button>
@@ -401,7 +414,7 @@ print("Hello world")</textarea></div>
   applyState();
 
   try {
-    const pos = JSON.parse(localStorage.getItem('ovr-logo-pos') || 'null');
+    const pos = JSON.parse(localStorage.getItem('aetheric-logo-pos') || 'null');
     if (pos) { logo.style.left = pos.x + 'px'; logo.style.top = pos.y + 'px'; logo.style.right = 'auto'; logo.style.transform = 'none'; }
     else { logo.style.right = '0.875rem'; logo.style.top = '50%'; }
   } catch {}
@@ -438,7 +451,7 @@ print("Hello world")</textarea></div>
     if (!dragging) return;
     dragging = false;
     const r = logo.getBoundingClientRect();
-    try { localStorage.setItem('ovr-logo-pos', JSON.stringify({ x: r.left, y: r.top })); } catch {}
+    try { localStorage.setItem('aetheric-logo-pos', JSON.stringify({ x: r.left, y: r.top })); } catch {}
   });
 
   $('side-left').addEventListener('click', () => { state.left = true; saveState(); applyState(); showToast('Sidebar moved left'); });
@@ -455,29 +468,98 @@ print("Hello world")</textarea></div>
     showToast(state.clipMode ? 'Mode: Clipboard' : 'Mode: Editor');
   }));
 
-  const logBuf = [];
-  function appendLog(msg) {
-    const t = new Date().toTimeString().slice(0, 8);
-    logBuf.push(`[${t}] ${msg}`);
-    $('logs-view').value = logBuf.join('\n');
-    $('logs-view').scrollTop = $('logs-view').scrollHeight;
+  let logMode = 'aetheric';
+  const nowTs = () => new Date().toTimeString().slice(0, 8);
+  const logBuf = [
+    `[${nowTs()}] Welcome to Aetheric!`,
+    `[${nowTs()}] System: Storage and workspace ready`,
+    `[${nowTs()}] System: Joined game session`,
+    `[${nowTs()}] Connected to Roblox VM`,
+    `[${nowTs()}] Executor environment ready`
+  ];
+  const rbxLogBuf = [
+    `[${nowTs()}] [Output] Roblox client output connected`,
+    `[${nowTs()}] [Info] CoreScripts loaded`,
+    `[${nowTs()}] [Warn] Sample warning message`,
+    `[${nowTs()}] [Error] Sample script error`
+  ];
+  function logClassForLine(line, isRoblox) {
+    const low = line.toLowerCase();
+    if (isRoblox) {
+      if (line.includes('[Error]') || line.includes('[Warn]') || low.includes('error') || low.includes('exception') || low.includes('failed')) return 'log-bad';
+      if (line.includes('[Info]')) return 'log-sys';
+      return 'log-good';
+    }
+    if (line.includes('Error:') || low.includes('failed') || low.includes('timed out') || low.includes('could not') || low.includes('cannot') || low.includes('error')) return 'log-bad';
+    if (line.includes('System:') || low.includes('queued') || low.includes('running script') || low.includes('autoexec') || low.includes('joined game') || low.includes('left game')) return 'log-sys';
+    if (low.includes('welcome to aetheric') || low.includes('connected') || low.includes('ready') || low.includes('successfully') || low.includes('executed')) return 'log-good';
+    return 'log-sys';
   }
-  $('logs-copy').addEventListener('click', () => navigator.clipboard.writeText($('logs-view').value).then(() => showToast('Copied logs')).catch(() => {}));
-  $('logs-clear').addEventListener('click', () => { logBuf.length = 0; $('logs-view').value = 'No logs yet.'; showToast('Logs cleared'); });
+  function renderLogs() {
+    const isRoblox = logMode === 'roblox';
+    const buf = isRoblox ? rbxLogBuf : logBuf;
+    const view = $('logs-view');
+    if (buf.length === 0) {
+      view.innerHTML = `<span class="log-ts">${isRoblox ? 'No Roblox logs yet.' : 'No logs yet.'}</span>`;
+      return;
+    }
+    view.innerHTML = buf.map(line => {
+      const cls = logClassForLine(line, isRoblox);
+      const m = line.match(/^(\[\d{2}:\d{2}:\d{2}\]\s*)(.*)$/);
+      if (m) {
+        return `<span class="log-ts">${esc(m[1])}</span><span class="${cls}">${esc(m[2])}</span>`;
+      }
+      return `<span class="${cls}">${esc(line)}</span>`;
+    }).join('\n');
+    view.scrollTop = view.scrollHeight;
+  }
+  function appendLog(msg) {
+    logBuf.push(`[${nowTs()}] ${msg}`);
+    if (logMode === 'aetheric') renderLogs();
+  }
+  $('logs-tab-ovr').addEventListener('click', () => {
+    logMode = 'aetheric';
+    $('logs-tab-ovr').classList.add('on');
+    $('logs-tab-rbx').classList.remove('on');
+    renderLogs();
+  });
+  $('logs-tab-rbx').addEventListener('click', () => {
+    logMode = 'roblox';
+    $('logs-tab-rbx').classList.add('on');
+    $('logs-tab-ovr').classList.remove('on');
+    renderLogs();
+  });
+  $('logs-copy').addEventListener('click', () => {
+    const buf = logMode === 'roblox' ? rbxLogBuf : logBuf;
+    navigator.clipboard.writeText(buf.join('\n')).then(() => showToast('Copied logs')).catch(() => {});
+  });
+  $('logs-clear').addEventListener('click', () => {
+    const buf = logMode === 'roblox' ? rbxLogBuf : logBuf;
+    buf.length = 0;
+    renderLogs();
+    showToast('Logs cleared');
+  });
+  renderLogs();
 
   async function execClip() {
     try {
       const txt = await navigator.clipboard.readText();
       if (!txt.trim()) { showToast('Clipboard is empty'); return; }
-      appendLog(`Executed clipboard (${txt.length} bytes)`);
+      appendLog('System: Running script...');
+      appendLog('Script executed successfully');
       showToast('Executed from Clipboard');
     } catch { showToast('Clipboard permission needed'); }
   }
   $('clip-exec').addEventListener('click', execClip);
   $('run').addEventListener('click', () => {
     if (state.clipMode) { execClip(); return; }
-    const src = $('code').value;
-    appendLog(`Executed editor (${src.length} bytes)`);
+    if (!$('code').value.trim()) {
+      appendLog('Error: Cannot execute empty script');
+      showToast('Empty script');
+      return;
+    }
+    appendLog('System: Running script...');
+    appendLog('Script executed successfully');
     showToast('Executed editor');
   });
   $('copy').addEventListener('click', () => navigator.clipboard.writeText($('code').value).then(() => showToast('Copied')).catch(() => {}));

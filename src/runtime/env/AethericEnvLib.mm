@@ -1,4 +1,4 @@
-#include "runtime/env/OverrideEnvInternal.h"
+#include "runtime/env/AethericEnvInternal.h"
 
 #import <CommonCrypto/CommonCryptor.h>
 #import <CommonCrypto/CommonDigest.h>
@@ -7,7 +7,7 @@
 #import <Security/Security.h>
 
 #include "fs/VirtualFS.h"
-#include "runtime/network/OverrideNetworking.h"
+#include "runtime/network/AethericNetworking.h"
 
 #include <ctype.h>
 #include <os/lock.h>
@@ -277,7 +277,7 @@ static int runAesCrypt(lua_State *L, CCOperation op) {
     }
 
     std::vector<uint8_t> ivBytes;
-    if (gEnvLua.gettop(L) >= 3 && gEnvLua.type(L, 3) == OVERRIDE_LUA_TSTRING) {
+    if (gEnvLua.gettop(L) >= 3 && gEnvLua.type(L, 3) == AETHERIC_LUA_TSTRING) {
         const char *ivB64 = gEnvLua.tolstring(L, 3, &ivLen);
         if (!base64DecodeString(ivB64, ivLen, ivBytes)) {
             return envRaiseError(L, "invalid base64 iv");
@@ -292,7 +292,7 @@ static int runAesCrypt(lua_State *L, CCOperation op) {
         ivBytes.resize(kCCBlockSizeAES128, 0);
     }
 
-    const char *modeStr = (gEnvLua.gettop(L) >= 4 && gEnvLua.type(L, 4) == OVERRIDE_LUA_TSTRING)
+    const char *modeStr = (gEnvLua.gettop(L) >= 4 && gEnvLua.type(L, 4) == AETHERIC_LUA_TSTRING)
         ? gEnvLua.tolstring(L, 4, nullptr)
         : "CBC";
     CCMode ccMode = kCCModeCBC;
@@ -629,7 +629,7 @@ static int l_writefile(lua_State *L) {
     }
     NSData *data = [NSData dataWithBytes:bytes length:len];
     NSError *err = nil;
-    if (![[OverrideVirtualFS shared] writeWorkspaceFile:rel data:data error:&err]) {
+    if (![[AethericVirtualFS shared] writeWorkspaceFile:rel data:data error:&err]) {
         return envRaiseError(L, err.localizedDescription.UTF8String ?: "writefile failed");
     }
     return 0;
@@ -641,7 +641,7 @@ static int l_readfile(lua_State *L) {
         return envRaiseError(L, "readfile expects a path");
     }
     NSError *err = nil;
-    NSData *data = [[OverrideVirtualFS shared] readWorkspaceFile:rel error:&err];
+    NSData *data = [[AethericVirtualFS shared] readWorkspaceFile:rel error:&err];
     if (!data) {
         return envRaiseError(L, err.localizedDescription.UTF8String ?: "file does not exist");
     }
@@ -658,7 +658,7 @@ static int l_appendfile(lua_State *L) {
     }
     NSData *data = [NSData dataWithBytes:bytes length:len];
     NSError *err = nil;
-    if (![[OverrideVirtualFS shared] appendWorkspaceFile:rel data:data error:&err]) {
+    if (![[AethericVirtualFS shared] appendWorkspaceFile:rel data:data error:&err]) {
         return envRaiseError(L, err.localizedDescription.UTF8String ?: "appendfile failed");
     }
     return 0;
@@ -670,7 +670,7 @@ static int l_delfile(lua_State *L) {
         return envRaiseError(L, "delfile expects a path");
     }
     NSError *err = nil;
-    if (![[OverrideVirtualFS shared] deleteWorkspaceFile:rel error:&err]) {
+    if (![[AethericVirtualFS shared] deleteWorkspaceFile:rel error:&err]) {
         return envRaiseError(L, err.localizedDescription.UTF8String ?: "delfile failed");
     }
     return 0;
@@ -678,7 +678,7 @@ static int l_delfile(lua_State *L) {
 
 static int l_isfile(lua_State *L) {
     NSString *rel = luaStringToRelPath(L, 1);
-    BOOL ok = rel ? [[OverrideVirtualFS shared] isFileAtWorkspacePath:rel] : NO;
+    BOOL ok = rel ? [[AethericVirtualFS shared] isFileAtWorkspacePath:rel] : NO;
     gEnvLua.pushboolean(L, ok ? 1 : 0);
     return 1;
 }
@@ -689,7 +689,7 @@ static int l_makefolder(lua_State *L) {
         return envRaiseError(L, "makefolder expects a path");
     }
     NSError *err = nil;
-    if (![[OverrideVirtualFS shared] makeWorkspaceFolder:rel error:&err]) {
+    if (![[AethericVirtualFS shared] makeWorkspaceFolder:rel error:&err]) {
         return envRaiseError(L, err.localizedDescription.UTF8String ?: "makefolder failed");
     }
     return 0;
@@ -697,7 +697,7 @@ static int l_makefolder(lua_State *L) {
 
 static int l_isfolder(lua_State *L) {
     NSString *rel = luaStringToRelPath(L, 1);
-    BOOL ok = rel ? [[OverrideVirtualFS shared] isFolderAtWorkspacePath:rel] : NO;
+    BOOL ok = rel ? [[AethericVirtualFS shared] isFolderAtWorkspacePath:rel] : NO;
     gEnvLua.pushboolean(L, ok ? 1 : 0);
     return 1;
 }
@@ -708,7 +708,7 @@ static int l_delfolder(lua_State *L) {
         return envRaiseError(L, "delfolder expects a path");
     }
     NSError *err = nil;
-    if (![[OverrideVirtualFS shared] deleteWorkspaceFolder:rel error:&err]) {
+    if (![[AethericVirtualFS shared] deleteWorkspaceFolder:rel error:&err]) {
         return envRaiseError(L, err.localizedDescription.UTF8String ?: "delfolder failed");
     }
     return 0;
@@ -716,7 +716,7 @@ static int l_delfolder(lua_State *L) {
 
 static int l_listfiles(lua_State *L) {
     NSString *rel = luaStringToRelPath(L, 1);
-    NSArray<NSString *> *items = [[OverrideVirtualFS shared] listWorkspacePath:rel ?: @""];
+    NSArray<NSString *> *items = [[AethericVirtualFS shared] listWorkspacePath:rel ?: @""];
     gEnvLua.createtable(L, static_cast<int>(items.count), 0);
     int tblIdx = gEnvLua.gettop(L);
     int idx = 0;
@@ -733,7 +733,7 @@ static int l_loadfile(lua_State *L) {
         return envRaiseError(L, "loadfile expects a path");
     }
     NSError *err = nil;
-    NSData *data = [[OverrideVirtualFS shared] readWorkspaceFile:rel error:&err];
+    NSData *data = [[AethericVirtualFS shared] readWorkspaceFile:rel error:&err];
     if (!data) {
         return envRaiseError(L, err.localizedDescription.UTF8String ?: "file does not exist");
     }
@@ -743,9 +743,9 @@ static int l_loadfile(lua_State *L) {
         gEnvLua.insert(L, -2);
         return 2;
     }
-    gEnvLua.set_proto_caps(L, -1, &OVERRIDE_FULL_CAPS);
-    auto *tv = reinterpret_cast<OverrideTValue *>(gEnvLua.toobject(L, -1));
-    if (tv && tv->tt == OVERRIDE_LUA_TFUNCTION) {
+    gEnvLua.set_proto_caps(L, -1, &AETHERIC_FULL_CAPS);
+    auto *tv = reinterpret_cast<AethericTValue *>(gEnvLua.toobject(L, -1));
+    if (tv && tv->tt == AETHERIC_LUA_TFUNCTION) {
         envMarkExecutorClosure(reinterpret_cast<void *>(tv->value));
     }
     return 1;
@@ -755,7 +755,7 @@ static int l_dofile(lua_State *L) {
     gEnvLua.pushvalue(L, 1);
     gEnvLua.insert(L, 1);
     int nres = l_loadfile(L);
-    if (nres == 2 && gEnvLua.type(L, -2) == OVERRIDE_LUA_TNIL) {
+    if (nres == 2 && gEnvLua.type(L, -2) == AETHERIC_LUA_TNIL) {
         const char *msg = gEnvLua.tolstring(L, -1, nullptr);
         return envRaiseError(L, msg ? msg : "dofile compile error");
     }
@@ -763,7 +763,7 @@ static int l_dofile(lua_State *L) {
         gEnvLua.getref(L, gGenvRef);
         gEnvLua.setfenv(L, -2);
     }
-    gEnvLua.call(L, 0, OVERRIDE_LUA_MULTRET);
+    gEnvLua.call(L, 0, AETHERIC_LUA_MULTRET);
     return gEnvLua.gettop(L);
 }
 
@@ -772,8 +772,8 @@ static int l_getcustomasset(lua_State *L) {
     if (!rel) {
         return envRaiseError(L, "getcustomasset expects a path");
     }
-    NSString *fullPath = [[OverrideVirtualFS shared] resolveWorkspacePath:rel];
-    if (!fullPath || ![[OverrideVirtualFS shared] isFileAtWorkspacePath:rel]) {
+    NSString *fullPath = [[AethericVirtualFS shared] resolveWorkspacePath:rel];
+    if (!fullPath || ![[AethericVirtualFS shared] isFileAtWorkspacePath:rel]) {
         return envRaiseError(L, "custom asset file does not exist");
     }
     NSString *cleanRel = rel;
@@ -786,17 +786,17 @@ static int l_getcustomasset(lua_State *L) {
     gCustomAssetMap[key] = disk;
     os_unfair_lock_unlock(&gAssetLock);
 
-    std::string uri = "rbxasset://override_custom/" + key;
+    std::string uri = "rbxasset://aetheric_custom/" + key;
     gEnvLua.pushlstring(L, uri.data(), uri.size());
     return 1;
 }
 
 static int l_request(lua_State *L) {
-    if (gEnvLua.type(L, 1) != OVERRIDE_LUA_TTABLE) {
+    if (gEnvLua.type(L, 1) != AETHERIC_LUA_TTABLE) {
         return envRaiseError(L, "request expects an options table");
     }
     gEnvLua.getfield(L, 1, "Url");
-    if (gEnvLua.type(L, -1) != OVERRIDE_LUA_TSTRING) {
+    if (gEnvLua.type(L, -1) != AETHERIC_LUA_TSTRING) {
         gEnvLua.settop(L, -2);
         gEnvLua.getfield(L, 1, "url");
     }
@@ -810,7 +810,7 @@ static int l_request(lua_State *L) {
 
     NSString *method = @"GET";
     gEnvLua.getfield(L, 1, "Method");
-    if (gEnvLua.type(L, -1) == OVERRIDE_LUA_TSTRING) {
+    if (gEnvLua.type(L, -1) == AETHERIC_LUA_TSTRING) {
         const char *mC = gEnvLua.tolstring(L, -1, nullptr);
         if (mC) {
             method = [NSString stringWithUTF8String:mC];
@@ -819,13 +819,13 @@ static int l_request(lua_State *L) {
     gEnvLua.settop(L, -2);
 
     NSMutableDictionary<NSString *, NSString *> *headers = [NSMutableDictionary dictionary];
-    headers[@"Override-Fingerprint"] = envPersistentHWID();
+    headers[@"Aetheric-Fingerprint"] = envPersistentHWID();
     gEnvLua.getfield(L, 1, "Headers");
-    if (gEnvLua.type(L, -1) == OVERRIDE_LUA_TTABLE) {
+    if (gEnvLua.type(L, -1) == AETHERIC_LUA_TTABLE) {
         int hIdx = gEnvLua.gettop(L);
         gEnvLua.pushnil(L);
         while (gEnvLua.next(L, hIdx) != 0) {
-            if (gEnvLua.type(L, -2) == OVERRIDE_LUA_TSTRING && gEnvLua.type(L, -1) == OVERRIDE_LUA_TSTRING) {
+            if (gEnvLua.type(L, -2) == AETHERIC_LUA_TSTRING && gEnvLua.type(L, -1) == AETHERIC_LUA_TSTRING) {
                 const char *k = gEnvLua.tolstring(L, -2, nullptr);
                 const char *v = gEnvLua.tolstring(L, -1, nullptr);
                 if (k && v) {
@@ -839,7 +839,7 @@ static int l_request(lua_State *L) {
 
     NSString *body = nil;
     gEnvLua.getfield(L, 1, "Body");
-    if (gEnvLua.type(L, -1) == OVERRIDE_LUA_TSTRING) {
+    if (gEnvLua.type(L, -1) == AETHERIC_LUA_TSTRING) {
         size_t bLen = 0;
         const char *bC = gEnvLua.tolstring(L, -1, &bLen);
         if (bC) {
@@ -848,7 +848,7 @@ static int l_request(lua_State *L) {
     }
     gEnvLua.settop(L, -2);
 
-    OverrideHTTPResponse *resp = [OverrideNetworking performRequestWithURL:urlStr method:method headers:headers body:body];
+    AethericHTTPResponse *resp = [AethericNetworking performRequestWithURL:urlStr method:method headers:headers body:body];
     gEnvLua.createtable(L, 0, 5);
     int resIdx = gEnvLua.gettop(L);
     gEnvLua.pushboolean(L, resp.success ? 1 : 0);
@@ -872,18 +872,65 @@ static int l_request(lua_State *L) {
 }
 
 static int l_httpget(lua_State *L) {
+    int urlIdx = (gEnvLua.type(L, 1) == AETHERIC_LUA_TSTRING) ? 1 : 2;
     size_t len = 0;
-    const char *urlC = gEnvLua.tolstring(L, 1, &len);
+    const char *urlC = (gEnvLua.type(L, urlIdx) == AETHERIC_LUA_TSTRING) ? gEnvLua.tolstring(L, urlIdx, &len) : nullptr;
     if (!urlC) {
-        return envRaiseError(L, "httpget expects a url string");
+        return envRaiseError(L, "HttpGet expects a url string");
     }
     NSString *url = [[NSString alloc] initWithBytes:urlC length:len encoding:NSUTF8StringEncoding];
-    NSDictionary<NSString *, NSString *> *headers = @{ @"Override-Fingerprint": envPersistentHWID() };
-    OverrideHTTPResponse *resp = [OverrideNetworking performRequestWithURL:url method:@"GET" headers:headers body:nil];
+    NSDictionary<NSString *, NSString *> *headers = @{ @"Aetheric-Fingerprint": envPersistentHWID() };
+    AethericHTTPResponse *resp = [AethericNetworking performRequestWithURL:url method:@"GET" headers:headers body:nil];
     if (!resp.success) {
         return envRaiseError(L, "HTTP request failed");
     }
-    gEnvLua.pushstring(L, resp.body.UTF8String ?: "");
+    NSData *bodyData = [resp.body dataUsingEncoding:NSUTF8StringEncoding];
+    if (bodyData && bodyData.length > 0) {
+        gEnvLua.pushlstring(L, static_cast<const char *>(bodyData.bytes), bodyData.length);
+    } else {
+        gEnvLua.pushstring(L, resp.body.UTF8String ?: "");
+    }
+    return 1;
+}
+
+static int l_httppost(lua_State *L) {
+    int urlIdx = (gEnvLua.type(L, 1) == AETHERIC_LUA_TSTRING) ? 1 : 2;
+    size_t ulen = 0;
+    const char *urlC = (gEnvLua.type(L, urlIdx) == AETHERIC_LUA_TSTRING) ? gEnvLua.tolstring(L, urlIdx, &ulen) : nullptr;
+    if (!urlC) {
+        return envRaiseError(L, "HttpPost expects a url string");
+    }
+    NSString *url = [[NSString alloc] initWithBytes:urlC length:ulen encoding:NSUTF8StringEncoding];
+    NSString *bodyStr = @"";
+    if (gEnvLua.type(L, urlIdx + 1) == AETHERIC_LUA_TSTRING) {
+        size_t blen = 0;
+        const char *bc = gEnvLua.tolstring(L, urlIdx + 1, &blen);
+        if (bc) {
+            bodyStr = [[NSString alloc] initWithBytes:bc length:blen encoding:NSUTF8StringEncoding] ?: @"";
+        }
+    }
+    NSString *ctype = @"application/json";
+    if (gEnvLua.type(L, urlIdx + 2) == AETHERIC_LUA_TSTRING) {
+        size_t clen = 0;
+        const char *cc = gEnvLua.tolstring(L, urlIdx + 2, &clen);
+        if (cc && clen > 0) {
+            ctype = [[NSString alloc] initWithBytes:cc length:clen encoding:NSUTF8StringEncoding] ?: ctype;
+        }
+    }
+    NSDictionary<NSString *, NSString *> *headers = @{
+        @"Aetheric-Fingerprint": envPersistentHWID(),
+        @"Content-Type": ctype
+    };
+    AethericHTTPResponse *resp = [AethericNetworking performRequestWithURL:url method:@"POST" headers:headers body:bodyStr];
+    if (!resp.success) {
+        return envRaiseError(L, "HTTP request failed");
+    }
+    NSData *bodyData = [resp.body dataUsingEncoding:NSUTF8StringEncoding];
+    if (bodyData && bodyData.length > 0) {
+        gEnvLua.pushlstring(L, static_cast<const char *>(bodyData.bytes), bodyData.length);
+    } else {
+        gEnvLua.pushstring(L, resp.body.UTF8String ?: "");
+    }
     return 1;
 }
 
@@ -905,7 +952,7 @@ static std::unordered_map<uint64_t, WsInstanceState> gWsInstances;
 static uint64_t gNextWsId = 1;
 
 static int l_ws_signal_connect(lua_State *L) {
-    if (gEnvLua.type(L, 1) != OVERRIDE_LUA_TTABLE || gEnvLua.type(L, 2) != OVERRIDE_LUA_TFUNCTION) {
+    if (gEnvLua.type(L, 1) != AETHERIC_LUA_TTABLE || gEnvLua.type(L, 2) != AETHERIC_LUA_TFUNCTION) {
         return envRaiseError(L, "Connect expects (signal, callback)");
     }
     gEnvLua.getfield(L, 1, "_listeners");
@@ -924,7 +971,7 @@ static int l_ws_signal_connect(lua_State *L) {
 
     gEnvLua.pushvalue(L, connIdx);
     envRegisterFunction(L, -1, "Disconnect", [](lua_State *L2) -> int {
-        if (gEnvLua.type(L2, 1) == OVERRIDE_LUA_TTABLE) {
+        if (gEnvLua.type(L2, 1) == AETHERIC_LUA_TTABLE) {
             gEnvLua.pushboolean(L2, 0);
             gEnvLua.setfield(L2, 1, "Connected");
         }
@@ -944,7 +991,7 @@ static void createLuaSignalObject(lua_State *L) {
 }
 
 static int l_ws_send(lua_State *L) {
-    if (gEnvLua.type(L, 1) != OVERRIDE_LUA_TTABLE) {
+    if (gEnvLua.type(L, 1) != AETHERIC_LUA_TTABLE) {
         return envRaiseError(L, "expected WebSocket object");
     }
     gEnvLua.getfield(L, 1, "__ovr_ws_id");
@@ -958,8 +1005,8 @@ static int l_ws_send(lua_State *L) {
     NSString *nsMsg = [[NSString alloc] initWithBytes:msg length:len encoding:NSUTF8StringEncoding];
     os_unfair_lock_lock(&gWsLock);
     auto it = gWsInstances.find(wsId);
-    OverrideWebSocketClient *client = (it != gWsInstances.end() && it->second.clientRef)
-        ? (__bridge OverrideWebSocketClient *)it->second.clientRef
+    AethericWebSocketClient *client = (it != gWsInstances.end() && it->second.clientRef)
+        ? (__bridge AethericWebSocketClient *)it->second.clientRef
         : nil;
     os_unfair_lock_unlock(&gWsLock);
     if (client) {
@@ -969,7 +1016,7 @@ static int l_ws_send(lua_State *L) {
 }
 
 static int l_ws_close(lua_State *L) {
-    if (gEnvLua.type(L, 1) != OVERRIDE_LUA_TTABLE) {
+    if (gEnvLua.type(L, 1) != AETHERIC_LUA_TTABLE) {
         return 0;
     }
     gEnvLua.getfield(L, 1, "__ovr_ws_id");
@@ -977,8 +1024,8 @@ static int l_ws_close(lua_State *L) {
     gEnvLua.settop(L, -2);
     os_unfair_lock_lock(&gWsLock);
     auto it = gWsInstances.find(wsId);
-    OverrideWebSocketClient *client = (it != gWsInstances.end() && it->second.clientRef)
-        ? (__bridge OverrideWebSocketClient *)it->second.clientRef
+    AethericWebSocketClient *client = (it != gWsInstances.end() && it->second.clientRef)
+        ? (__bridge AethericWebSocketClient *)it->second.clientRef
         : nil;
     os_unfair_lock_unlock(&gWsLock);
     if (client) {
@@ -994,7 +1041,7 @@ static int l_websocket_connect(lua_State *L) {
         return envRaiseError(L, "WebSocket.connect expects a url string");
     }
     NSString *url = [[NSString alloc] initWithBytes:urlC length:len encoding:NSUTF8StringEncoding];
-    OverrideWebSocketClient *client = [OverrideWebSocketClient connectToURLString:url headers:nil];
+    AethericWebSocketClient *client = [AethericWebSocketClient connectToURLString:url headers:nil];
     if (!client) {
         return envRaiseError(L, "WebSocket connection failed");
     }
@@ -1065,7 +1112,8 @@ static const char *const kB64DecAliases[] = {
 static const char *const kLz4CompAliases[] = {"lz4compress", "crypt.lz4compress"};
 static const char *const kLz4DecompAliases[] = {"lz4decompress", "crypt.lz4decompress"};
 static const char *const kRequestAliases[] = {"request", "http_request", "http.request", "syn.request"};
-static const char *const kHttpGetAliases[] = {"httpget"};
+static const char *const kHttpGetAliases[] = {"httpget", "HttpGet", "HttpGetAsync"};
+static const char *const kHttpPostAliases[] = {"httppost", "HttpPost", "HttpPostAsync"};
 static const char *const kWsConnectAliases[] = {"WebSocket.connect", "websocket.connect", "syn.websocket.connect"};
 
 }
@@ -1112,9 +1160,18 @@ void envRegisterFilesystemAndNetworkLibs(lua_State *L, int envIdx) {
     envRegisterFunction(L, envIdx, "getsynasset", l_getcustomasset);
 
     envRegisterAliases(L, kRequestAliases, 4, l_request);
-    envRegisterAliases(L, kHttpGetAliases, 1, l_httpget);
+    envRegisterAliases(L, kHttpGetAliases, 3, l_httpget);
+    envRegisterAliases(L, kHttpPostAliases, 3, l_httppost);
     envRegisterAliases(L, kWsConnectAliases, 3, l_websocket_connect);
     gEnvLua.settop(L, envIdx);
+}
+
+int envHttpGetImpl(lua_State *L) {
+    return l_httpget(L);
+}
+
+int envHttpPostImpl(lua_State *L) {
+    return l_httppost(L);
 }
 
 void envInstallEngineHooks(void) {
@@ -1145,24 +1202,24 @@ void envPumpWebSocketQueue(lua_State *L) {
         }
 
         gEnvLua.getref(L, sigRef);
-        if (gEnvLua.type(L, -1) != OVERRIDE_LUA_TTABLE) {
+        if (gEnvLua.type(L, -1) != AETHERIC_LUA_TTABLE) {
             gEnvLua.settop(L, -2);
             continue;
         }
         gEnvLua.getfield(L, -1, "_listeners");
         int listIdx = gEnvLua.gettop(L);
-        if (gEnvLua.type(L, listIdx) == OVERRIDE_LUA_TTABLE) {
+        if (gEnvLua.type(L, listIdx) == AETHERIC_LUA_TTABLE) {
             int n = static_cast<int>(gEnvLua.objlen(L, listIdx));
             for (int i = 1; i <= n; i++) {
                 gEnvLua.rawgeti(L, listIdx, i);
                 int connIdx = gEnvLua.gettop(L);
-                if (gEnvLua.type(L, connIdx) == OVERRIDE_LUA_TTABLE) {
+                if (gEnvLua.type(L, connIdx) == AETHERIC_LUA_TTABLE) {
                     gEnvLua.getfield(L, connIdx, "Connected");
                     bool connected = gEnvLua.toboolean(L, -1) != 0;
                     gEnvLua.settop(L, -2);
                     if (connected) {
                         gEnvLua.getfield(L, connIdx, "_fn");
-                        if (gEnvLua.type(L, -1) == OVERRIDE_LUA_TFUNCTION) {
+                        if (gEnvLua.type(L, -1) == AETHERIC_LUA_TFUNCTION) {
                             int nargs = 0;
                             if (!ev.isClose) {
                                 gEnvLua.pushlstring(L, ev.payload.data(), ev.payload.size());
@@ -1185,7 +1242,7 @@ void envResetLibState(void) {
     os_unfair_lock_lock(&gWsLock);
     for (auto &kv : gWsInstances) {
         if (kv.second.clientRef) {
-            OverrideWebSocketClient *c = (__bridge_transfer OverrideWebSocketClient *)kv.second.clientRef;
+            AethericWebSocketClient *c = (__bridge_transfer AethericWebSocketClient *)kv.second.clientRef;
             [c close];
         }
     }

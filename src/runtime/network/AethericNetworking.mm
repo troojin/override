@@ -1,15 +1,15 @@
-#import "runtime/network/OverrideNetworking.h"
+#import "runtime/network/AethericNetworking.h"
 
-@implementation OverrideHTTPResponse
+@implementation AethericHTTPResponse
 @end
 
-@interface OverrideWebSocketClient ()
+@interface AethericWebSocketClient ()
 @property (nonatomic, strong) NSURLSession *session;
 @property (nonatomic, strong) NSURLSessionWebSocketTask *task;
 @property (nonatomic, assign) BOOL openState;
 @end
 
-@implementation OverrideWebSocketClient
+@implementation AethericWebSocketClient
 
 - (BOOL)isOpen {
     return self.openState;
@@ -21,7 +21,7 @@
     if (!url) {
         return nil;
     }
-    OverrideWebSocketClient *client = [[OverrideWebSocketClient alloc] init];
+    AethericWebSocketClient *client = [[AethericWebSocketClient alloc] init];
     NSURLSessionConfiguration *cfg = [NSURLSessionConfiguration defaultSessionConfiguration];
     client.session = [NSURLSession sessionWithConfiguration:cfg];
     NSMutableURLRequest *req = [NSMutableURLRequest requestWithURL:url];
@@ -39,9 +39,9 @@
     if (!self.openState || !self.task) {
         return;
     }
-    __weak OverrideWebSocketClient *weakSelf = self;
+    __weak AethericWebSocketClient *weakSelf = self;
     [self.task receiveMessageWithCompletionHandler:^(NSURLSessionWebSocketMessage *message, NSError *error) {
-        OverrideWebSocketClient *strongSelf = weakSelf;
+        AethericWebSocketClient *strongSelf = weakSelf;
         if (!strongSelf) {
             return;
         }
@@ -94,13 +94,13 @@
 
 @end
 
-@implementation OverrideNetworking
+@implementation AethericNetworking
 
-+ (OverrideHTTPResponse *)performRequestWithURL:(NSString *)urlString
++ (AethericHTTPResponse *)performRequestWithURL:(NSString *)urlString
                                          method:(nullable NSString *)method
                                         headers:(nullable NSDictionary<NSString *, NSString *> *)headers
                                            body:(nullable NSString *)body {
-    OverrideHTTPResponse *resp = [[OverrideHTTPResponse alloc] init];
+    AethericHTTPResponse *resp = [[AethericHTTPResponse alloc] init];
     resp.success = NO;
     resp.statusCode = 0;
     resp.statusMessage = @"";

@@ -5,20 +5,24 @@
 #import <stdlib.h>
 #import <string.h>
 #include <string>
+#include <vector>
 #include "Luau/Allocator.h"
 #include "Luau/Ast.h"
 #include "Luau/BytecodeBuilder.h"
+#include "Luau/BytecodeUtils.h"
 #include "Luau/Compiler.h"
 #include "Luau/Parser.h"
 #import "config/Offsets.h"
-#import "runtime/env/OverrideEnvAPI.h"
-#import "runtime/bridge/OverrideLuaAPI.h"
+#import "runtime/env/AethericEnvAPI.h"
+#import "runtime/bridge/AethericLuaAPI.h"
 #import "runtime/bridge/ScriptBridge.h"
 #import "ui/ModMenuView.h"
+#import "crash/CrashReporter.h"
+#import "runtime/network/AethericNetworking.h"
 
 namespace {
 
-using OverrideOffsets::VersionOffsets;
+using AethericOffsets::VersionOffsets;
 
 static constexpr size_t kWHSJStepSlot      = 9;
 static constexpr size_t kVtablePrefixSlots = 2;
@@ -28,6 +32,12 @@ struct MutexGuardLayout {
     void *mutexPtr;
     uint8_t locked;
     uint8_t pad[7];
+};
+
+struct BridgeTValue {
+    uint64_t value;
+    uint32_t extra;
+    int32_t tt;
 };
 
 using FnMutexLock             = void (*)(MutexGuardLayout *guard, void *mtx, int tryFlag);
@@ -44,6 +54,10 @@ using FnSetProtoCaps          = void (*)(lua_State *L, int idx, const uint64_t *
 using FnSpawnCFunction        = int (*)(lua_State *L);
 using FnSandboxThread         = void (*)(lua_State *L);
 using FnTaskSpawn             = int (*)(lua_State *L);
+using FnLuaFNewProto          = void *(*)(lua_State *L);
+using FnLuaMNew               = void *(*)(lua_State *L, size_t size, uint8_t memcat);
+using FnLuaFNewLclosure       = void *(*)(lua_State *L, int nelems, void *e, void *p);
+using FnLuaSNewLstr           = void *(*)(lua_State *L, const char *str, size_t len);
 using FnGetSingleSurfaceApp   = void *(*)(void);
 using FnSingleSurfaceIsInGame = bool (*)(void *app);
 
@@ -66,6 +80,10 @@ struct ResolvedAPI {
     FnSpawnCFunction spawnCFunction = nullptr;
     FnSandboxThread sandboxThread = nullptr;
     FnTaskSpawn taskSpawn = nullptr;
+    FnLuaFNewProto luaFNewProto = nullptr;
+    FnLuaMNew luaMNew = nullptr;
+    FnLuaFNewLclosure luaFNewLclosure = nullptr;
+    FnLuaSNewLstr luaSNewLstr = nullptr;
     FnGetSingleSurfaceApp getSingleSurfaceApp = nullptr;
     FnSingleSurfaceIsInGame singleSurfaceIsInGame = nullptr;
 
@@ -83,7 +101,7 @@ struct ScopedUnfairLock {
 };
 
 static ResolvedAPI gAPI;
-static OverrideLuaAPI gEnvAPI;
+static AethericLuaAPI gEnvAPI;
 static lua_State *gRegisteredEnvState = nullptr;
 static NSString *gLastAttachDiag = nil;
 static os_unfair_lock gBridgeLock = OS_UNFAIR_LOCK_INIT;
@@ -139,10 +157,558 @@ static std::string readJobName(uintptr_t jobAddr) {
 
 static const VersionOffsets *selectVersionOffsets() {
     NSString *ver = [[NSBundle mainBundle] objectForInfoDictionaryKey:@"CFBundleShortVersionString"];
-    return OverrideOffsets::findOffsetsForVersion([ver isKindOfClass:[NSString class]] ? ver.UTF8String : nullptr);
+    return AethericOffsets::findOffsetsForVersion([ver isKindOfClass:[NSString class]] ? ver.UTF8String : nullptr);
 }
 
 static bool compileForRoblox(const char *src, size_t len, std::string &outBytecode, std::string &outError);
+
+static bool resolveImportForProto(lua_State *L, const BridgeTValue *kPtr, uint32_t sizek, uint32_t id, BridgeTValue *outTv) {
+    outTv->value = 0;
+    outTv->extra = 0;
+    outTv->tt = AETHERIC_LUA_TNIL;
+    if (!L || !gEnvAPI.getfield || !gEnvAPI.type || !gEnvAPI.toobject || !gEnvAPI.settop) {
+        return false;
+    }
+    int count = static_cast<int>(id >> 30);
+    if (count < 1 || count > 3) {
+        return false;
+    }
+    uint32_t ids[3] = {
+        (id >> 20) & 0x3ffU,
+        (id >> 10) & 0x3ffU,
+        id & 0x3ffU
+    };
+    const auto *off = gEnvAPI.offsets;
+    if (!off) {
+        return false;
+    }
+    int savedTop = gEnvAPI.gettop(L);
+    for (int step = 0; step < count; step++) {
+        uint32_t idx = ids[step];
+        if (idx >= sizek || kPtr[idx].tt != AETHERIC_LUA_TSTRING || !kPtr[idx].value) {
+            gEnvAPI.settop(L, savedTop);
+            return false;
+        }
+        const char *key = reinterpret_cast<const char *>(kPtr[idx].value) + off->tstringData;
+        if (step == 0) {
+            gEnvAPI.getfield(L, AETHERIC_LUA_GLOBALSINDEX, key);
+        } else {
+            int curType = gEnvAPI.type(L, -1);
+            if (curType != AETHERIC_LUA_TTABLE) {
+                gEnvAPI.settop(L, savedTop);
+                return false;
+            }
+            gEnvAPI.getfield(L, -1, key);
+        }
+        if (gEnvAPI.type(L, -1) == AETHERIC_LUA_TNIL) {
+            gEnvAPI.settop(L, savedTop);
+            return false;
+        }
+    }
+    auto *resTv = reinterpret_cast<BridgeTValue *>(gEnvAPI.toobject(L, -1));
+    if (resTv) {
+        *outTv = *resTv;
+    }
+    gEnvAPI.settop(L, savedTop);
+    return outTv->tt != AETHERIC_LUA_TNIL;
+}
+
+static int bridgeDeserializeBytecode(lua_State *L, const char *chunkname, const std::string &bytecode, std::string &outError) {
+    const VersionOffsets *off = gAPI.off;
+    if (!L || !off || !gAPI.luaFNewProto || !gAPI.luaMNew || !gAPI.luaFNewLclosure || !gAPI.luaSNewLstr ||
+        !gEnvAPI.pushnil || !gEnvAPI.toobject || !gEnvAPI.createtable || !gEnvAPI.settop) {
+        outError = "missing deserializer API";
+        return 1;
+    }
+
+    const uint8_t *buf = reinterpret_cast<const uint8_t *>(bytecode.data());
+    size_t len = bytecode.size();
+    size_t pos = 0;
+
+    auto readByte = [&](uint8_t &out) -> bool {
+        if (pos >= len) return false;
+        out = buf[pos++];
+        return true;
+    };
+    auto readU32 = [&](uint32_t &out) -> bool {
+        if (pos + 4 > len) return false;
+        memcpy(&out, buf + pos, 4);
+        pos += 4;
+        return true;
+    };
+    auto readVarInt = [&](uint32_t &out) -> bool {
+        uint32_t result = 0;
+        uint32_t shift = 0;
+        uint8_t byte = 0;
+        do {
+            if (pos >= len || shift >= 35) return false;
+            byte = buf[pos++];
+            result |= static_cast<uint32_t>(byte & 0x7f) << shift;
+            shift += 7;
+        } while (byte & 0x80);
+        out = result;
+        return true;
+    };
+
+    uint8_t version = 0;
+    if (!readByte(version) || version < 3 || version > 14) {
+        outError = "unsupported bytecode version";
+        return 1;
+    }
+    uint8_t typesVersion = 0;
+    if (version >= 4) {
+        if (!readByte(typesVersion)) {
+            outError = "truncated bytecode header";
+            return 1;
+        }
+    }
+
+    uint8_t *gPtr = *reinterpret_cast<uint8_t **>(reinterpret_cast<uint8_t *>(L) + off->luaStateGlobal);
+    struct ScopedGCPause {
+        uint64_t *threshPtr;
+        uint8_t *stoppedPtr;
+        uint64_t savedThresh;
+        uint8_t savedStopped;
+        explicit ScopedGCPause(uint8_t *g)
+            : threshPtr(g ? reinterpret_cast<uint64_t *>(g + 0x30) : nullptr),
+              stoppedPtr(g ? (g + 0x59) : nullptr),
+              savedThresh(0),
+              savedStopped(0) {
+            if (threshPtr) {
+                savedThresh = *threshPtr;
+                *threshPtr = UINT64_MAX;
+            }
+            if (stoppedPtr) {
+                savedStopped = *stoppedPtr;
+                *stoppedPtr = 1;
+            }
+        }
+        ~ScopedGCPause() {
+            if (stoppedPtr) {
+                *stoppedPtr = savedStopped;
+            }
+            if (threshPtr) {
+                *threshPtr = savedThresh;
+            }
+        }
+    } gcPause(gPtr);
+
+    uint32_t stringCount = 0;
+    if (!readVarInt(stringCount)) {
+        outError = "truncated string table";
+        return 1;
+    }
+    std::vector<void *> strings;
+    strings.reserve(stringCount);
+    for (uint32_t i = 0; i < stringCount; i++) {
+        uint32_t slen = 0;
+        if (!readVarInt(slen) || pos + slen > len) {
+            outError = "truncated string entry";
+            return 1;
+        }
+        void *ts = gAPI.luaSNewLstr(L, reinterpret_cast<const char *>(buf + pos), slen);
+        pos += slen;
+        strings.push_back(ts);
+    }
+
+    while (true) {
+        uint8_t utTag = 0;
+        if (!readByte(utTag)) {
+            outError = "truncated userdata table";
+            return 1;
+        }
+        if (utTag == 0) break;
+        uint32_t utName = 0;
+        if (!readVarInt(utName)) {
+            outError = "truncated userdata entry";
+            return 1;
+        }
+    }
+
+    uint32_t protoCount = 0;
+    if (!readVarInt(protoCount) || protoCount == 0) {
+        outError = "empty proto list";
+        return 1;
+    }
+
+    uint8_t memcat = *reinterpret_cast<const uint8_t *>(reinterpret_cast<const uint8_t *>(L) + 4);
+    void *env = *reinterpret_cast<void **>(reinterpret_cast<uint8_t *>(L) + off->luaStateGt);
+    const char *cname = (chunkname && chunkname[0]) ? chunkname : "=Aetheric";
+    void *sourceTs = gAPI.luaSNewLstr(L, cname, strlen(cname));
+
+    std::vector<uint8_t *> protos(protoCount, nullptr);
+    for (uint32_t i = 0; i < protoCount; i++) {
+        protos[i] = reinterpret_cast<uint8_t *>(gAPI.luaFNewProto(L));
+        if (!protos[i]) {
+            outError = "failed to allocate proto";
+            return 1;
+        }
+    }
+
+    for (uint32_t pi = 0; pi < protoCount; pi++) {
+        size_t protoEnd = len;
+        if (version >= 12) {
+            uint32_t protoBytes = 0;
+            if (!readVarInt(protoBytes) || pos + protoBytes > len) {
+                outError = "truncated proto payload";
+                return 1;
+            }
+            protoEnd = pos + protoBytes;
+        }
+
+        uint8_t *p = protos[pi];
+        uint8_t maxstacksize = 0, numparams = 0, nups = 0, isvararg = 0, flags = 0;
+        if (!readByte(maxstacksize) || !readByte(numparams) || !readByte(nups) || !readByte(isvararg)) {
+            outError = "truncated proto header";
+            return 1;
+        }
+        if (version >= 4 && !readByte(flags)) {
+            outError = "truncated proto flags";
+            return 1;
+        }
+        p[3] = maxstacksize;
+        p[off->protoNumparams] = numparams;
+        p[off->protoNups] = nups;
+        p[off->protoIsVararg] = isvararg;
+        p[6] = flags;
+
+        if (typesVersion >= 1) {
+            uint32_t typeInfoLen = 0;
+            if (!readVarInt(typeInfoLen) || pos + typeInfoLen > protoEnd) {
+                outError = "truncated typeinfo";
+                return 1;
+            }
+            pos += typeInfoLen;
+        }
+
+        uint32_t sizecode = 0;
+        if (!readVarInt(sizecode) || pos + static_cast<size_t>(sizecode) * 4 > protoEnd) {
+            outError = "truncated code";
+            return 1;
+        }
+        void *codeMem = nullptr;
+        if (sizecode > 0) {
+            codeMem = gAPI.luaMNew(L, static_cast<size_t>(sizecode) * 4, memcat);
+            memcpy(codeMem, buf + pos, static_cast<size_t>(sizecode) * 4);
+            pos += static_cast<size_t>(sizecode) * 4;
+            uint32_t *codeWords = reinterpret_cast<uint32_t *>(codeMem);
+            for (uint32_t pc = 0; pc < sizecode;) {
+                uint32_t insn = codeWords[pc];
+                uint8_t encOp = static_cast<uint8_t>(insn & 0xffu);
+                uint8_t rawOp = static_cast<uint8_t>(encOp * 203u);
+                int opLen = Luau::getOpLength(static_cast<LuauOpcode>(rawOp));
+                if (opLen < 1) {
+                    opLen = 1;
+                }
+                uint8_t decOp = gAPI.opcodeTable ? gAPI.opcodeTable[encOp] : encOp;
+                codeWords[pc] = (insn & ~0xffu) | static_cast<uint32_t>(decOp);
+                pc += static_cast<uint32_t>(opLen);
+            }
+        }
+        *reinterpret_cast<void **>(p + off->protoCode) = codeMem;
+        *reinterpret_cast<void **>(p + off->protoCodeEntry) = codeMem;
+        *reinterpret_cast<int32_t *>(p + off->protoSizeCode) = static_cast<int32_t>(sizecode);
+
+        uint32_t sizek = 0;
+        if (!readVarInt(sizek)) {
+            outError = "truncated constant count";
+            return 1;
+        }
+        BridgeTValue *kPtr = nullptr;
+        if (sizek > 0) {
+            kPtr = reinterpret_cast<BridgeTValue *>(gAPI.luaMNew(L, static_cast<size_t>(sizek) * sizeof(BridgeTValue), memcat));
+            memset(kPtr, 0, static_cast<size_t>(sizek) * sizeof(BridgeTValue));
+        }
+        *reinterpret_cast<void **>(p + off->protoK) = kPtr;
+        *reinterpret_cast<int32_t *>(p + off->protoSizeK) = static_cast<int32_t>(sizek);
+
+        for (uint32_t ci = 0; ci < sizek; ci++) {
+            uint8_t ctype = 0;
+            if (!readByte(ctype)) {
+                outError = "truncated constant";
+                return 1;
+            }
+            BridgeTValue *tv = &kPtr[ci];
+            switch (ctype) {
+                case 0:
+                    tv->tt = AETHERIC_LUA_TNIL;
+                    break;
+                case 1: {
+                    uint8_t bval = 0;
+                    if (!readByte(bval)) return 1;
+                    tv->value = bval ? 1 : 0;
+                    tv->tt = AETHERIC_LUA_TBOOLEAN;
+                    break;
+                }
+                case 2: {
+                    if (pos + 8 > protoEnd) return 1;
+                    memcpy(&tv->value, buf + pos, 8);
+                    pos += 8;
+                    tv->tt = AETHERIC_LUA_TNUMBER;
+                    break;
+                }
+                case 3: {
+                    uint32_t sid = 0;
+                    if (!readVarInt(sid)) return 1;
+                    if (sid > 0 && sid <= strings.size()) {
+                        tv->value = reinterpret_cast<uint64_t>(strings[sid - 1]);
+                        tv->tt = AETHERIC_LUA_TSTRING;
+                    }
+                    break;
+                }
+                case 4: {
+                    uint32_t impId = 0;
+                    if (!readU32(impId)) return 1;
+                    resolveImportForProto(L, kPtr, sizek, impId, tv);
+                    break;
+                }
+                case 5: {
+                    uint32_t tlen = 0;
+                    if (!readVarInt(tlen)) return 1;
+                    gEnvAPI.createtable(L, 0, static_cast<int>(tlen));
+                    int tblIdx = gEnvAPI.gettop(L);
+                    for (uint32_t ti = 0; ti < tlen; ti++) {
+                        uint32_t kIdx = 0;
+                        if (!readVarInt(kIdx)) {
+                            gEnvAPI.settop(L, -2);
+                            return 1;
+                        }
+                        if (kIdx < sizek && gEnvAPI.rawset && gEnvAPI.pushnil) {
+                            gEnvAPI.pushnil(L);
+                            auto *kTv = reinterpret_cast<BridgeTValue *>(gEnvAPI.toobject(L, -1));
+                            if (kTv) *kTv = kPtr[kIdx];
+                            gEnvAPI.pushnil(L);
+                            auto *vTv = reinterpret_cast<BridgeTValue *>(gEnvAPI.toobject(L, -1));
+                            if (vTv) {
+                                vTv->value = 0;
+                                vTv->extra = 0;
+                                vTv->tt = AETHERIC_LUA_TNUMBER;
+                            }
+                            gEnvAPI.rawset(L, tblIdx);
+                        }
+                    }
+                    auto *tblTv = reinterpret_cast<BridgeTValue *>(gEnvAPI.toobject(L, -1));
+                    if (tblTv) {
+                        *tv = *tblTv;
+                    }
+                    gEnvAPI.settop(L, -2);
+                    break;
+                }
+                case 6: {
+                    uint32_t pid = 0;
+                    if (!readVarInt(pid)) return 1;
+                    if (pid < protos.size()) {
+                        uint8_t nups = protos[pid][off->protoNups];
+                        uint8_t *subCl = reinterpret_cast<uint8_t *>(gAPI.luaFNewLclosure(L, static_cast<int>(nups), env, protos[pid]));
+                        if (subCl) {
+                            subCl[5] = nups != 0 ? 1 : 0;
+                        }
+                        tv->value = reinterpret_cast<uint64_t>(subCl);
+                        tv->tt = AETHERIC_LUA_TFUNCTION;
+                    }
+                    break;
+                }
+                case 7: {
+                    if (pos + 16 > protoEnd) return 1;
+                    float vec[4] = {};
+                    memcpy(vec, buf + pos, 16);
+                    pos += 16;
+                    memcpy(&tv->value, vec, 8);
+                    memcpy(&tv->extra, &vec[2], 4);
+                    tv->tt = AETHERIC_LUA_TVECTOR;
+                    break;
+                }
+                case 8: {
+                    uint32_t tlen = 0;
+                    if (!readVarInt(tlen)) return 1;
+                    gEnvAPI.createtable(L, 0, static_cast<int>(tlen));
+                    int tblIdx = gEnvAPI.gettop(L);
+                    for (uint32_t ti = 0; ti < tlen; ti++) {
+                        uint32_t kIdx = 0, cVal = 0;
+                        if (!readVarInt(kIdx) || !readU32(cVal)) {
+                            gEnvAPI.settop(L, -2);
+                            return 1;
+                        }
+                        if (kIdx < sizek && cVal < sizek && gEnvAPI.rawset && gEnvAPI.pushnil) {
+                            gEnvAPI.pushnil(L);
+                            auto *kTv = reinterpret_cast<BridgeTValue *>(gEnvAPI.toobject(L, -1));
+                            if (kTv) *kTv = kPtr[kIdx];
+                            gEnvAPI.pushnil(L);
+                            auto *vTv = reinterpret_cast<BridgeTValue *>(gEnvAPI.toobject(L, -1));
+                            if (vTv) *vTv = kPtr[cVal];
+                            gEnvAPI.rawset(L, tblIdx);
+                        }
+                    }
+                    auto *tblTv = reinterpret_cast<BridgeTValue *>(gEnvAPI.toobject(L, -1));
+                    if (tblTv) {
+                        *tv = *tblTv;
+                    }
+                    gEnvAPI.settop(L, -2);
+                    break;
+                }
+                case 11: {
+                    if (pos + 32 > protoEnd) return 1;
+                    double dvec[4] = {};
+                    memcpy(dvec, buf + pos, 32);
+                    pos += 32;
+                    float fvec[3] = {static_cast<float>(dvec[0]), static_cast<float>(dvec[1]), static_cast<float>(dvec[2])};
+                    memcpy(&tv->value, fvec, 8);
+                    memcpy(&tv->extra, &fvec[2], 4);
+                    tv->tt = AETHERIC_LUA_TVECTOR;
+                    break;
+                }
+                default:
+                    outError = "unsupported constant tag";
+                    return 1;
+            }
+        }
+
+        uint32_t sizep = 0;
+        if (!readVarInt(sizep)) {
+            outError = "truncated child protos";
+            return 1;
+        }
+        void **pArr = nullptr;
+        if (sizep > 0) {
+            pArr = reinterpret_cast<void **>(gAPI.luaMNew(L, static_cast<size_t>(sizep) * sizeof(void *), memcat));
+            for (uint32_t j = 0; j < sizep; j++) {
+                uint32_t cid = 0;
+                if (!readVarInt(cid) || cid >= protos.size()) {
+                    outError = "invalid child proto";
+                    return 1;
+                }
+                pArr[j] = protos[cid];
+            }
+        }
+        *reinterpret_cast<void **>(p + off->protoP) = pArr;
+        *reinterpret_cast<int32_t *>(p + off->protoSizeP) = static_cast<int32_t>(sizep);
+
+        uint32_t linedefined = 0, debugnameId = 0;
+        if (!readVarInt(linedefined) || !readVarInt(debugnameId)) {
+            outError = "truncated proto debug info";
+            return 1;
+        }
+        *reinterpret_cast<int32_t *>(p + off->protoLinedefined) = static_cast<int32_t>(linedefined);
+        *reinterpret_cast<void **>(p + off->protoSource) = sourceTs;
+        if (debugnameId > 0 && debugnameId <= strings.size()) {
+            *reinterpret_cast<void **>(p + off->protoDebugname) = strings[debugnameId - 1];
+        }
+
+        uint8_t hasLines = 0;
+        if (readByte(hasLines) && hasLines) {
+            uint8_t lg = 0;
+            if (readByte(lg) && sizecode > 0 && lg < 32 && pos + sizecode <= protoEnd) {
+                *reinterpret_cast<uint8_t *>(p + off->protoLinegaplog2) = lg;
+                uint32_t intervals = ((sizecode - 1) >> lg) + 1;
+                uint32_t alignedCode = (sizecode + 3u) & ~3u;
+                uint32_t totalBytes = alignedCode + intervals * 4u;
+                if (pos + sizecode + intervals * 4u <= protoEnd) {
+                    uint8_t *liBuf = reinterpret_cast<uint8_t *>(gAPI.luaMNew(L, totalBytes, memcat));
+                    uint8_t *lineBytes = liBuf;
+                    int32_t *absLines = reinterpret_cast<int32_t *>(liBuf + alignedCode);
+                    uint8_t lastOff = 0;
+                    for (uint32_t li = 0; li < sizecode; li++) {
+                        lastOff = static_cast<uint8_t>(lastOff + buf[pos++]);
+                        lineBytes[li] = lastOff;
+                    }
+                    int32_t lastLine = 0;
+                    for (uint32_t ai = 0; ai < intervals; ai++) {
+                        int32_t delta = 0;
+                        memcpy(&delta, buf + pos, 4);
+                        pos += 4;
+                        lastLine += delta;
+                        absLines[ai] = lastLine;
+                    }
+                    *reinterpret_cast<void **>(p + off->protoLineinfo) = lineBytes;
+                    *reinterpret_cast<void **>(p + 8) = absLines;
+                    *reinterpret_cast<uint32_t *>(p + 0xa0) = totalBytes;
+                }
+            }
+        }
+
+        if (version >= 12) {
+            pos = protoEnd;
+        } else {
+            uint8_t hasDebug = 0;
+            if (readByte(hasDebug) && hasDebug) {
+                uint32_t nLocals = 0;
+                if (readVarInt(nLocals)) {
+                    for (uint32_t li = 0; li < nLocals; li++) {
+                        uint32_t ln = 0, spc = 0, epc = 0;
+                        uint8_t reg = 0;
+                        readVarInt(ln);
+                        readVarInt(spc);
+                        readVarInt(epc);
+                        readByte(reg);
+                    }
+                }
+                uint32_t nUpvals = 0;
+                if (readVarInt(nUpvals)) {
+                    for (uint32_t ui = 0; ui < nUpvals; ui++) {
+                        uint32_t un = 0;
+                        readVarInt(un);
+                    }
+                }
+            }
+            uint32_t fbCount = 0;
+            if (readVarInt(fbCount)) {
+                for (uint32_t fi = 0; fi < fbCount; fi++) {
+                    uint8_t kind = 0;
+                    if (readByte(kind) && (kind == 0 || kind == 1)) {
+                        uint32_t arg = 0;
+                        readVarInt(arg);
+                    }
+                }
+            }
+            if ((flags & 8u) != 0) {
+                uint32_t cost = 0;
+                readVarInt(cost);
+            }
+        }
+    }
+
+    uint32_t mainId = 0;
+    if (!readVarInt(mainId) || mainId >= protos.size()) {
+        outError = "invalid main proto";
+        return 1;
+    }
+    void *mainCl = gAPI.luaFNewLclosure(L, 0, env, protos[mainId]);
+    if (!mainCl) {
+        outError = "failed to create main closure";
+        return 1;
+    }
+    gEnvAPI.pushnil(L);
+    auto *topTv = reinterpret_cast<BridgeTValue *>(gEnvAPI.toobject(L, -1));
+    topTv->value = reinterpret_cast<uint64_t>(mainCl);
+    topTv->extra = 0;
+    topTv->tt = AETHERIC_LUA_TFUNCTION;
+    gAPI.setProtoCaps(L, -1, &kFullCapabilities);
+    return 0;
+}
+
+static int bridgeLoadCompiled(lua_State *L, const char *cname, const std::string &bytecode, std::string &outError) {
+    if (bytecode.size() < 0x100) {
+        int st = gAPI.luauLoad(L, cname, bytecode.data(), bytecode.size(), 0);
+        if (st == 0) {
+            gAPI.setProtoCaps(L, -1, &kFullCapabilities);
+            return 0;
+        }
+        size_t errLen = 0;
+        const char *errMsg = gAPI.luaToLString ? gAPI.luaToLString(L, -1, &errLen) : nullptr;
+        outError = (errMsg && errLen) ? std::string(errMsg, errLen) : "load error";
+        return st;
+    }
+    int st = bridgeDeserializeBytecode(L, cname, bytecode, outError);
+    if (st != 0) {
+        if (outError.empty()) {
+            outError = "load error";
+        }
+        if (gEnvAPI.pushlstring) {
+            gEnvAPI.pushlstring(L, outError.data(), outError.size());
+        }
+    }
+    return st;
+}
 
 static int bridgeCompileAndLoad(lua_State *L, const char *source, size_t len, const char *chunkname) {
     if (!L || !source || !gAPI.luauLoad || !gEnvAPI.pushlstring || !gAPI.setProtoCaps) {
@@ -157,12 +723,9 @@ static int bridgeCompileAndLoad(lua_State *L, const char *source, size_t len, co
         gEnvAPI.pushlstring(L, compileErr.data(), compileErr.size());
         return 1;
     }
-    const char *cname = (chunkname && chunkname[0]) ? chunkname : "=Override";
-    int st = gAPI.luauLoad(L, cname, bytecode.data(), bytecode.size(), 0);
-    if (st == 0) {
-        gAPI.setProtoCaps(L, -1, &kFullCapabilities);
-    }
-    return st;
+    const char *cname = (chunkname && chunkname[0]) ? chunkname : "=Aetheric";
+    std::string loadErr;
+    return bridgeLoadCompiled(L, cname, bytecode, loadErr);
 }
 
 static uint32_t bridgeGetIdentity(lua_State *L) {
@@ -228,7 +791,7 @@ static int bridgeGetRef(lua_State *L, int ref) {
         gEnvAPI.pushnil(L);
         return 0;
     }
-    return gEnvAPI.rawgeti(L, OVERRIDE_LUA_REGISTRYINDEX, ref);
+    return gEnvAPI.rawgeti(L, AETHERIC_LUA_REGISTRYINDEX, ref);
 }
 
 static void populateEnvAPI(intptr_t slide, const VersionOffsets *off) {
@@ -329,13 +892,13 @@ static void ensureEnvRegistered(lua_State *baseState, void *sc) {
         return;
     }
     if (gRegisteredEnvState != nullptr) {
-        OverrideResetEnvAPI();
+        AethericResetEnvAPI();
     }
     gEnvAPI.base_state = baseState;
     gEnvAPI.script_context = sc;
-    OverrideRegisterEnvAPI(baseState, &gEnvAPI);
+    AethericRegisterEnvAPI(baseState, &gEnvAPI);
     gRegisteredEnvState = baseState;
-    [ModMenuManager appendLog:[NSString stringWithFormat:@"Env registered on VM L=0x%lx", (unsigned long)baseState]];
+    [ModMenuManager appendLog:@"Executor environment ready"];
 }
 
 static bool resolveRobloxLib() {
@@ -382,6 +945,10 @@ static bool resolveRobloxLib() {
     gAPI.spawnCFunction        = reinterpret_cast<FnSpawnCFunction>(at(off->spawnCFunction));
     gAPI.sandboxThread         = reinterpret_cast<FnSandboxThread>(at(off->sandboxThread));
     gAPI.taskSpawn             = reinterpret_cast<FnTaskSpawn>(at(off->taskSpawn));
+    gAPI.luaFNewProto          = reinterpret_cast<FnLuaFNewProto>(at(off->luaFNewProto));
+    gAPI.luaMNew               = reinterpret_cast<FnLuaMNew>(at(off->luaMNew));
+    gAPI.luaFNewLclosure       = reinterpret_cast<FnLuaFNewLclosure>(at(off->luaFNewLclosure));
+    gAPI.luaSNewLstr           = reinterpret_cast<FnLuaSNewLstr>(at(off->luaSNewLstr));
     gAPI.getSingleSurfaceApp   = reinterpret_cast<FnGetSingleSurfaceApp>(at(off->getSingleSurfaceApp));
     gAPI.singleSurfaceIsInGame = reinterpret_cast<FnSingleSurfaceIsInGame>(at(off->singleSurfaceIsInGame));
     populateEnvAPI(slide, off);
@@ -443,7 +1010,7 @@ static lua_State *decodeGlobalState(void *scriptContext) {
             continue;
         }
         const uint8_t *rawObj = reinterpret_cast<const uint8_t *>(candidate);
-        if (rawObj[1] != OVERRIDE_LUA_TTHREAD) {
+        if (rawObj[1] != AETHERIC_LUA_TTHREAD) {
             continue;
         }
         lua_State *L = reinterpret_cast<lua_State *>(candidate);
@@ -668,12 +1235,94 @@ static void *findWaitingHybridScriptsJob() {
     return result;
 }
 
+static NSString *luaLongBracketEncode(NSString *text) {
+    NSString *s = text ?: @"";
+    for (NSUInteger eqCount = 0; eqCount < 16; eqCount++) {
+        NSMutableString *eq = [NSMutableString string];
+        for (NSUInteger i = 0; i < eqCount; i++) {
+            [eq appendString:@"="];
+        }
+        NSString *closeTok = [NSString stringWithFormat:@"]%@]", eq];
+        if ([s rangeOfString:closeTok].location == NSNotFound) {
+            NSString *openTok = [NSString stringWithFormat:@"[%@[", eq];
+            NSString *prefix = [s hasPrefix:@"\n"] ? @"\n" : @"";
+            return [NSString stringWithFormat:@"%@%@%@%@", openTok, prefix, s, closeTok];
+        }
+    }
+    return @"\"\"";
+}
+
+static NSString *preprocessHttpLoadstrings(NSString *source, NSString **outError) {
+    if (!source || source.length == 0) {
+        return source;
+    }
+    NSString *trimmed = [source stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    NSString *standalonePat = @"^loadstring\\s*\\(\\s*(?:game\\s*:\\s*HttpGet(?:Async)?|game\\s*\\.\\s*HttpGet(?:Async)?\\(\\s*game\\s*,|httpget)\\s*(?:\\(\\s*)?[\"'](https?://[^\"']+)[\"']\\s*(?:,\\s*(?:true|false))?\\s*\\)\\s*\\)\\s*(?:\\(\\s*\\))?\\s*;?\\s*$";
+    NSRegularExpression *standaloneRx = [NSRegularExpression regularExpressionWithPattern:standalonePat options:NSRegularExpressionCaseInsensitive error:nil];
+    NSTextCheckingResult *standaloneMatch = standaloneRx ? [standaloneRx firstMatchInString:trimmed options:0 range:NSMakeRange(0, trimmed.length)] : nil;
+    if (standaloneMatch && standaloneMatch.numberOfRanges >= 2) {
+        NSString *url = [trimmed substringWithRange:[standaloneMatch rangeAtIndex:1]];
+        [AethericCrashReporter setBreadcrumb:"execute:http_fetch"];
+        [ModMenuManager appendLog:[NSString stringWithFormat:@"System: Fetching %@", url]];
+        AethericHTTPResponse *resp = [AethericNetworking performRequestWithURL:url method:@"GET" headers:nil body:nil];
+        if (!resp.success || !resp.body) {
+            if (outError) {
+                *outError = [NSString stringWithFormat:@"HTTP fetch failed (status %ld)", (long)resp.statusCode];
+            }
+            return nil;
+        }
+        [ModMenuManager appendLog:[NSString stringWithFormat:@"System: Loaded %lu bytes from URL", (unsigned long)resp.body.length]];
+        return resp.body;
+    }
+
+    NSString *callPat = @"(?:game\\s*:\\s*HttpGet(?:Async)?\\s*\\(\\s*|game\\s*\\.\\s*HttpGet(?:Async)?\\s*\\(\\s*game\\s*,\\s*|httpget\\s*\\(\\s*)[\"'](https?://[^\"']+)[\"']\\s*(?:,\\s*(?:true|false)\\s*)?\\)";
+    NSRegularExpression *callRx = [NSRegularExpression regularExpressionWithPattern:callPat options:NSRegularExpressionCaseInsensitive error:nil];
+    NSArray<NSTextCheckingResult *> *matches = callRx ? [callRx matchesInString:source options:0 range:NSMakeRange(0, source.length)] : nil;
+    if (!matches || matches.count == 0) {
+        return source;
+    }
+
+    NSMutableDictionary<NSString *, NSString *> *cache = [NSMutableDictionary dictionary];
+    NSMutableString *rewritten = [source mutableCopy];
+    [AethericCrashReporter setBreadcrumb:"execute:http_fetch"];
+    for (NSInteger idx = static_cast<NSInteger>(matches.count) - 1; idx >= 0; idx--) {
+        NSTextCheckingResult *m = matches[static_cast<NSUInteger>(idx)];
+        if (m.numberOfRanges < 2) {
+            continue;
+        }
+        NSString *url = [source substringWithRange:[m rangeAtIndex:1]];
+        NSString *body = cache[url];
+        if (!body) {
+            [ModMenuManager appendLog:[NSString stringWithFormat:@"System: Fetching %@", url]];
+            AethericHTTPResponse *resp = [AethericNetworking performRequestWithURL:url method:@"GET" headers:nil body:nil];
+            if (!resp.success || !resp.body) {
+                if (outError) {
+                    *outError = [NSString stringWithFormat:@"HTTP fetch failed (status %ld)", (long)resp.statusCode];
+                }
+                return nil;
+            }
+            body = resp.body;
+            cache[url] = body;
+        }
+        [rewritten replaceCharactersInRange:m.range withString:luaLongBracketEncode(body)];
+    }
+    return rewritten;
+}
+
 static void executeOneOnVMThread(lua_State *baseState, NSString *source) {
-    NSData *utf8Data = [source dataUsingEncoding:NSUTF8StringEncoding];
+    [AethericCrashReporter setLastExec:source];
+    NSString *fetchErr = nil;
+    NSString *resolvedSource = preprocessHttpLoadstrings(source, &fetchErr);
+    if (!resolvedSource) {
+        [ModMenuManager appendLog:[NSString stringWithFormat:@"Error: %@", fetchErr ?: @"HTTP fetch failed"]];
+        return;
+    }
+    NSData *utf8Data = [resolvedSource dataUsingEncoding:NSUTF8StringEncoding];
     if (!utf8Data || utf8Data.length == 0) {
         return;
     }
 
+    [AethericCrashReporter setBreadcrumb:"execute:compile"];
     size_t len = utf8Data.length;
     std::string bytecode;
     std::string compileErr;
@@ -681,7 +1330,7 @@ static void executeOneOnVMThread(lua_State *baseState, NSString *source) {
         NSString *msg = compileErr.empty()
             ? @"compile error"
             : [NSString stringWithUTF8String:compileErr.c_str()];
-        [ModMenuManager appendLog:[NSString stringWithFormat:@"Luau compile error: %@", msg]];
+        [ModMenuManager appendLog:[NSString stringWithFormat:@"Error: Script syntax error %@", msg]];
         return;
     }
 
@@ -689,7 +1338,7 @@ static void executeOneOnVMThread(lua_State *baseState, NSString *source) {
     lua_State *co = gAPI.luaNewThread(baseState);
     if (!co) {
         gAPI.luaSetTop(baseState, savedTop);
-        [ModMenuManager appendLog:@"Execute failed: lua_newthread returned null"];
+        [ModMenuManager appendLog:@"Error: Could not create script thread"];
         return;
     }
 
@@ -703,32 +1352,35 @@ static void executeOneOnVMThread(lua_State *baseState, NSString *source) {
 
     if (gAPI.sandboxThread && gAPI.luaReplace) {
         gAPI.sandboxThread(co);
-        gAPI.luaReplace(co, OVERRIDE_LUA_GLOBALSINDEX);
+        gAPI.luaReplace(co, AETHERIC_LUA_GLOBALSINDEX);
     }
 
-    OverrideAttachThreadEnv(co);
+    [AethericCrashReporter setBreadcrumb:"execute:attach_env"];
+    AethericAttachThreadEnv(co);
 
-    int loadStatus = gAPI.luauLoad(co, "=Override", bytecode.data(), bytecode.size(), 0);
+    [AethericCrashReporter setBreadcrumb:"execute:load"];
+    std::string loadErr;
+    int loadStatus = bridgeLoadCompiled(co, "=Aetheric", bytecode, loadErr);
     if (loadStatus != 0) {
-        size_t errLen = 0;
-        const char *errMsg = gAPI.luaToLString(co, -1, &errLen);
-        NSString *msg = errMsg
-            ? [[NSString alloc] initWithBytes:errMsg length:errLen encoding:NSUTF8StringEncoding]
-            : @"load error";
+        NSString *msg = loadErr.empty()
+            ? @"load error"
+            : [NSString stringWithUTF8String:loadErr.c_str()];
         gAPI.luaSetTop(co, 0);
         gAPI.luaSetTop(baseState, savedTop);
-        [ModMenuManager appendLog:[NSString stringWithFormat:@"Luau load error: %@", msg]];
+        [ModMenuManager appendLog:[NSString stringWithFormat:@"Error: Failed to load script (%@)", msg]];
         return;
     }
 
+    [AethericCrashReporter setBreadcrumb:"execute:spawn"];
     gAPI.setProtoCaps(co, -1, &kFullCapabilities);
     if (gAPI.taskSpawn) {
         gAPI.taskSpawn(co);
     } else {
         gAPI.spawnCFunction(co);
     }
+    [AethericCrashReporter setBreadcrumb:"execute:done"];
     gAPI.luaSetTop(baseState, savedTop);
-    [ModMenuManager appendLog:[NSString stringWithFormat:@"Executed (%lu bytes -> %lu bc)", (unsigned long)len, (unsigned long)bytecode.size()]];
+    [ModMenuManager appendLog:@"Script executed successfully"];
 }
 
 static uint64_t hook_whsj_step(void *job, const void *stats) {
@@ -739,7 +1391,7 @@ static uint64_t hook_whsj_step(void *job, const void *stats) {
         return res;
     }
 
-    NSArray<NSString *> *batch = nil;
+    NSString *nextScript = nil;
     lua_State *L = nullptr;
     void *sc = nullptr;
     {
@@ -761,20 +1413,21 @@ static uint64_t hook_whsj_step(void *job, const void *stats) {
         gScriptContext = sc;
         gGlobalState = L;
         if (gExecQueue && gExecQueue.count > 0) {
-            batch = [gExecQueue copy];
-            [gExecQueue removeAllObjects];
+            nextScript = [gExecQueue objectAtIndex:0];
+            [gExecQueue removeObjectAtIndex:0];
         }
     }
 
     gInExec = true;
     @autoreleasepool {
+        [AethericCrashReporter setBreadcrumb:"whsj:register_env"];
         ensureEnvRegistered(L, sc);
-        OverridePumpEnvFrame(L);
-        if (batch) {
-            for (NSString *src in batch) {
-                executeOneOnVMThread(L, src);
-            }
+        [AethericCrashReporter setBreadcrumb:"whsj:pump_frame"];
+        AethericPumpEnvFrame(L);
+        if (nextScript) {
+            executeOneOnVMThread(L, nextScript);
         }
+        [AethericCrashReporter setBreadcrumb:"whsj:idle"];
     }
     gInExec = false;
     return res;
@@ -798,7 +1451,7 @@ static void detachLocked(bool clearQueue) {
             [gExecQueue removeAllObjects];
         }
         if (gRegisteredEnvState != nullptr) {
-            OverrideResetEnvAPI();
+            AethericResetEnvAPI();
             gRegisteredEnvState = nullptr;
         }
     }
@@ -873,8 +1526,6 @@ static bool attachLocked() {
         gHookedJob = job;
         __atomic_thread_fence(__ATOMIC_RELEASE);
         *vtSlot = &gCloneVtableStorage[kVtablePrefixSlots];
-        [ModMenuManager appendLog:[NSString stringWithFormat:@"WHSJ hooked job=0x%lx sc=0x%lx L=0x%lx",
-                                   (unsigned long)job, (unsigned long)sc, (unsigned long)L]];
     }
     return true;
 }
@@ -904,20 +1555,20 @@ static void schedulePendingAttachRetry(NSInteger remaining) {
         if (!attached && hasPending && remaining > 0 && inGame) {
             schedulePendingAttachRetry(remaining - 1);
         } else if (!attached && hasPending) {
-            [ModMenuManager appendLog:[NSString stringWithFormat:@"Execute failed: VM not attached (%@)", gLastAttachDiag ?: @"session ended"]];
+            [ModMenuManager appendLog:@"Error: Could not run script (VM unavailable)"];
         }
     });
 }
 
 }
 
-@implementation OverrideScriptBridge
+@implementation AethericScriptBridge
 
 + (instancetype)shared {
-    static OverrideScriptBridge *instance = nil;
+    static AethericScriptBridge *instance = nil;
     static dispatch_once_t onceToken;
     dispatch_once(&onceToken, ^{
-        instance = [[OverrideScriptBridge alloc] init];
+        instance = [[AethericScriptBridge alloc] init];
     });
     return instance;
 }

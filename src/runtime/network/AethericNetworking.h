@@ -2,7 +2,7 @@
 
 NS_ASSUME_NONNULL_BEGIN
 
-@interface OverrideHTTPResponse : NSObject
+@interface AethericHTTPResponse : NSObject
 
 @property (nonatomic, assign) BOOL success;
 @property (nonatomic, assign) NSInteger statusCode;
@@ -12,7 +12,7 @@ NS_ASSUME_NONNULL_BEGIN
 
 @end
 
-@interface OverrideWebSocketClient : NSObject
+@interface AethericWebSocketClient : NSObject
 
 @property (nonatomic, copy, nullable) void (^onMessage)(NSString *message);
 @property (nonatomic, copy, nullable) void (^onClose)(void);
@@ -25,9 +25,9 @@ NS_ASSUME_NONNULL_BEGIN
 
 @end
 
-@interface OverrideNetworking : NSObject
+@interface AethericNetworking : NSObject
 
-+ (OverrideHTTPResponse *)performRequestWithURL:(NSString *)urlString
++ (AethericHTTPResponse *)performRequestWithURL:(NSString *)urlString
                                          method:(nullable NSString *)method
                                         headers:(nullable NSDictionary<NSString *, NSString *> *)headers
                                            body:(nullable NSString *)body;

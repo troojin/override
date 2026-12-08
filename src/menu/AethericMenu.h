@@ -2,7 +2,7 @@
 
 NS_ASSUME_NONNULL_BEGIN
 
-@interface OverrideMenu : NSObject
+@interface AethericMenu : NSObject
 
 + (void)configure;
 + (void)onSessionStarted;

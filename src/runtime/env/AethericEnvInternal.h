@@ -6,26 +6,26 @@
 #include <string>
 
 #include "config/Offsets.h"
-#include "runtime/bridge/OverrideLuaAPI.h"
+#include "runtime/bridge/AethericLuaAPI.h"
 
-static constexpr uint64_t OVERRIDE_EXECUTOR_CAP_BIT = 1ULL << 63;
-static constexpr uint64_t OVERRIDE_FULL_CAPS = 0xFFFFFFFFFFFFFFFFULL;
-static constexpr uint8_t OVERRIDE_LUA_OK = 0;
-static constexpr uint8_t OVERRIDE_LUA_YIELD = 1;
-static constexpr uint8_t OVERRIDE_LUA_BREAK = 6;
+static constexpr uint64_t AETHERIC_EXECUTOR_CAP_BIT = 1ULL << 63;
+static constexpr uint64_t AETHERIC_FULL_CAPS = 0xFFFFFFFFFFFFFFFFULL;
+static constexpr uint8_t AETHERIC_LUA_OK = 0;
+static constexpr uint8_t AETHERIC_LUA_YIELD = 1;
+static constexpr uint8_t AETHERIC_LUA_BREAK = 6;
 
-struct OverrideTValue {
+struct AethericTValue {
     uint64_t value;
     uint32_t extra;
     int32_t tt;
 };
 
-struct OverrideLuaCallS {
+struct AethericLuaCallS {
     void *func;
     int nresults;
 };
 
-extern OverrideLuaAPI gEnvLua;
+extern AethericLuaAPI gEnvLua;
 extern bool gEnvRegistered;
 extern int gGenvRef;
 extern int gRenvRef;
@@ -40,7 +40,7 @@ int envYieldableCall(lua_State *L, int nargs, int nresults);
 void envRegisterFunction(lua_State *L, int tableIdx, const char *name, lua_CFunction fn, lua_Continuation cont = nullptr, int nup = 0);
 void envRegisterAliases(lua_State *L, const char *const *paths, size_t count, lua_CFunction fn, lua_Continuation cont = nullptr);
 void envEnsureSubtable(lua_State *L, int rootIdx, const char *name);
-void envPushValueOrNil(lua_State *L, const OverrideTValue *tv);
+void envPushValueOrNil(lua_State *L, const AethericTValue *tv);
 
 bool envIsExecutorThread(lua_State *L);
 void envMarkExecutorThread(lua_State *L);
@@ -58,6 +58,9 @@ NSString *envAssetRootDirectory(void);
 void envRegisterCryptAndCodecLibs(lua_State *L, int envIdx);
 void envRegisterFilesystemAndNetworkLibs(lua_State *L, int envIdx);
 void envRegisterRobloxAndDrawingLibs(lua_State *L, int envIdx);
+
+int envHttpGetImpl(lua_State *L);
+int envHttpPostImpl(lua_State *L);
 
 void envInstallEngineHooks(void);
 void envEnsureLazyLuaHooks(lua_State *L);

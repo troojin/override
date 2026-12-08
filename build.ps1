@@ -86,14 +86,15 @@ if (-not (Test-Path $luauLib)) {
   -framework UniformTypeIdentifiers `
   -x objective-c++ `
   "$root\src\Tweak.mm" `
+  "$root\src\crash\CrashReporter.mm" `
   "$root\src\hooks\Hooks.mm" `
   "$root\src\fs\VirtualFS.mm" `
-  "$root\src\runtime\network\OverrideNetworking.mm" `
-  "$root\src\runtime\env\OverrideEnvAPI.mm" `
-  "$root\src\runtime\env\OverrideEnvLib.mm" `
-  "$root\src\runtime\env\OverrideEnvRoblox.mm" `
+  "$root\src\runtime\network\AethericNetworking.mm" `
+  "$root\src\runtime\env\AethericEnvAPI.mm" `
+  "$root\src\runtime\env\AethericEnvLib.mm" `
+  "$root\src\runtime\env\AethericEnvRoblox.mm" `
   "$root\src\runtime\bridge\ScriptBridge.mm" `
-  "$root\src\menu\OverrideMenu.mm" `
+  "$root\src\menu\AethericMenu.mm" `
   "$root\src\ui\ModMenuView.mm" `
   -x none `
   $luauLib `

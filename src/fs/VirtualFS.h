@@ -2,7 +2,7 @@
 
 NS_ASSUME_NONNULL_BEGIN
 
-@interface OverrideVFSItem : NSObject
+@interface AethericVFSItem : NSObject
 
 @property (nonatomic, copy) NSString *name;
 @property (nonatomic, copy) NSString *relativePath;
@@ -12,7 +12,7 @@ NS_ASSUME_NONNULL_BEGIN
 
 @end
 
-@interface OverrideVirtualFS : NSObject
+@interface AethericVirtualFS : NSObject
 
 + (instancetype)shared;
 
@@ -34,7 +34,7 @@ NS_ASSUME_NONNULL_BEGIN
 - (BOOL)deleteWorkspaceFolder:(NSString *)relativePath error:(NSError **)error;
 - (NSArray<NSString *> *)listWorkspacePath:(NSString *)relativePath;
 
-- (NSArray<OverrideVFSItem *> *)listItemsAtRelativeFolder:(NSString *)relativeFolder;
+- (NSArray<AethericVFSItem *> *)listItemsAtRelativeFolder:(NSString *)relativeFolder;
 - (nullable NSString *)readTextAtRelativePath:(NSString *)relativePath;
 - (BOOL)writeText:(NSString *)text atRelativePath:(NSString *)relativePath error:(NSError **)error;
 - (BOOL)createFolderAtRelativePath:(NSString *)relativePath error:(NSError **)error;

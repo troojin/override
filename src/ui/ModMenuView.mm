@@ -123,6 +123,7 @@ static NSAttributedString *highlightLuaSource(NSString *src, BOOL enabled, CGFlo
 @property (nonatomic, strong) NSLayoutConstraint *mainTrailingConstraint;
 
 @property (nonatomic, strong) UIButton *floatingLogo;
+@property (nonatomic, strong) UILabel *brandLabel;
 @property (nonatomic, strong) NSArray<UIButton *> *navButtons;
 @property (nonatomic, strong) NSArray<UIView *> *pages;
 @property (nonatomic, assign) NSInteger activePageIndex;
@@ -228,8 +229,8 @@ static NSAttributedString *highlightLuaSource(NSString *src, BOOL enabled, CGFlo
         [self loadHubPage];
     } @catch (NSException *ex) {
         NSString *log = [NSString stringWithFormat:@"viewDidLoad exception: %@ | %@\n%@\n", ex.name, ex.reason, ex.callStackSymbols];
-        NSLog(@"[Override] %@", log);
-        [[OverrideVirtualFS shared] writeText:log atRelativePath:@"workspace/crash.log" error:nil];
+        NSLog(@"[Aetheric] %@", log);
+        [[AethericVirtualFS shared] writeText:log atRelativePath:@"workspace/crash.log" error:nil];
     }
 }
 
@@ -240,7 +241,7 @@ static NSAttributedString *highlightLuaSource(NSString *src, BOOL enabled, CGFlo
 
 - (void)loadSettings {
     NSUserDefaults *ud = [NSUserDefaults standardUserDefaults];
-    NSDictionary *dict = [ud dictionaryForKey:@"override-menu-settings"];
+    NSDictionary *dict = [ud dictionaryForKey:@"aetheric-menu-settings"];
     self.compactMode = dict[@"compact"] ? [dict[@"compact"] boolValue] : NO;
     self.syntaxHighlight = dict[@"hl"] ? [dict[@"hl"] boolValue] : YES;
     self.swipeEnabled = dict[@"swipe"] ? [dict[@"swipe"] boolValue] : YES;
@@ -261,11 +262,11 @@ static NSAttributedString *highlightLuaSource(NSString *src, BOOL enabled, CGFlo
         @"left": @(self.sidebarOnLeft),
         @"logoClick": @(self.floatingLogoClickable),
         @"clipMode": @(self.executeFromClipboardMode)
-    } forKey:@"override-menu-settings"];
+    } forKey:@"aetheric-menu-settings"];
 }
 
 - (void)loadSavedScripts {
-    NSArray *arr = [[NSUserDefaults standardUserDefaults] arrayForKey:@"override-menu-scripts"];
+    NSArray *arr = [[NSUserDefaults standardUserDefaults] arrayForKey:@"aetheric-menu-scripts"];
     self.savedScripts = [NSMutableArray array];
     if (arr) {
         for (NSDictionary *d in arr) {
@@ -275,7 +276,7 @@ static NSAttributedString *highlightLuaSource(NSString *src, BOOL enabled, CGFlo
 }
 
 - (void)persistSavedScripts {
-    [[NSUserDefaults standardUserDefaults] setObject:self.savedScripts forKey:@"override-menu-scripts"];
+    [[NSUserDefaults standardUserDefaults] setObject:self.savedScripts forKey:@"aetheric-menu-scripts"];
 }
 
 - (UIImage *)sfSymbol:(NSString *)name size:(CGFloat)size {
@@ -498,6 +499,31 @@ static NSAttributedString *highlightLuaSource(NSString *src, BOOL enabled, CGFlo
         [nav.leadingAnchor constraintEqualToAnchor:sidebar.leadingAnchor constant:8],
         [nav.trailingAnchor constraintEqualToAnchor:sidebar.trailingAnchor constant:-8]
     ]];
+
+    UIView *brandRow = [[UIView alloc] init];
+    [brandRow.heightAnchor constraintEqualToConstant:34].active = YES;
+    UIView *brandDot = [[UIView alloc] init];
+    brandDot.backgroundColor = ovrPurpleColor();
+    brandDot.layer.cornerRadius = 4;
+    brandDot.translatesAutoresizingMaskIntoConstraints = NO;
+    UILabel *brandLbl = [[UILabel alloc] init];
+    brandLbl.text = @"Aetheric";
+    brandLbl.textColor = ovrWhiteColor();
+    brandLbl.font = [UIFont systemFontOfSize:14.5 weight:UIFontWeightBold];
+    brandLbl.translatesAutoresizingMaskIntoConstraints = NO;
+    [brandRow addSubview:brandDot];
+    [brandRow addSubview:brandLbl];
+    [NSLayoutConstraint activateConstraints:@[
+        [brandDot.leadingAnchor constraintEqualToAnchor:brandRow.leadingAnchor constant:12],
+        [brandDot.centerYAnchor constraintEqualToAnchor:brandRow.centerYAnchor],
+        [brandDot.widthAnchor constraintEqualToConstant:8],
+        [brandDot.heightAnchor constraintEqualToConstant:8],
+        [brandLbl.leadingAnchor constraintEqualToAnchor:brandDot.trailingAnchor constant:10],
+        [brandLbl.centerYAnchor constraintEqualToAnchor:brandRow.centerYAnchor],
+        [brandLbl.trailingAnchor constraintLessThanOrEqualToAnchor:brandRow.trailingAnchor constant:-8]
+    ]];
+    self.brandLabel = brandLbl;
+    [nav addArrangedSubview:brandRow];
 
     NSArray *items = @[
         @[@"Home", @"house"],
@@ -921,7 +947,7 @@ static NSAttributedString *highlightLuaSource(NSString *src, BOOL enabled, CGFlo
     top.translatesAutoresizingMaskIntoConstraints = NO;
     [box addSubview:top];
 
-    UISegmentedControl *seg = [[UISegmentedControl alloc] initWithItems:@[@"Override", @"Roblox"]];
+    UISegmentedControl *seg = [[UISegmentedControl alloc] initWithItems:@[@"Aetheric", @"Roblox"]];
     seg.selectedSegmentIndex = 0;
     seg.backgroundColor = ovrPanelBg();
     seg.selectedSegmentTintColor = ovrPurpleColor();
@@ -974,6 +1000,38 @@ static NSAttributedString *highlightLuaSource(NSString *src, BOOL enabled, CGFlo
     [self refreshLogsView];
 }
 
+static UIColor *ovrLogColorForLine(NSString *line, BOOL isRoblox) {
+    UIColor *badCol = [UIColor colorWithRed:0.96 green:0.38 blue:0.40 alpha:1.0];
+    UIColor *sysCol = [UIColor colorWithRed:0.42 green:0.72 blue:1.00 alpha:1.0];
+    UIColor *goodCol = [UIColor colorWithRed:0.36 green:0.88 blue:0.56 alpha:1.0];
+    NSString *lower = line.lowercaseString;
+    if (isRoblox) {
+        if ([line containsString:@"[Error]"] || [lower containsString:@"error"] || [lower containsString:@"exception"] || [lower containsString:@"failed"]) {
+            return badCol;
+        }
+        if ([line containsString:@"[Warn]"]) {
+            return badCol;
+        }
+        if ([line containsString:@"[Info]"]) {
+            return sysCol;
+        }
+        return goodCol;
+    }
+    if ([line containsString:@"Error:"] || [lower containsString:@"failed"] || [lower containsString:@"timed out"] ||
+        [lower containsString:@"could not"] || [lower containsString:@"cannot"] || [lower containsString:@"error"]) {
+        return badCol;
+    }
+    if ([line containsString:@"System:"] || [lower containsString:@"queued"] || [lower containsString:@"running script"] ||
+        [lower containsString:@"autoexec"] || [lower containsString:@"joined game"] || [lower containsString:@"left game"]) {
+        return sysCol;
+    }
+    if ([lower containsString:@"welcome to aetheric"] || [lower containsString:@"connected"] ||
+        [lower containsString:@"ready"] || [lower containsString:@"successfully"] || [lower containsString:@"executed"]) {
+        return goodCol;
+    }
+    return sysCol;
+}
+
 - (void)refreshLogsView {
     if (!self.logsTextView) {
         return;
@@ -984,11 +1042,50 @@ static NSAttributedString *highlightLuaSource(NSString *src, BOOL enabled, CGFlo
     @synchronized (targetBuf) {
         lines = [targetBuf copy];
     }
+    UIFont *font = [UIFont monospacedSystemFontOfSize:11.5 weight:UIFontWeightRegular];
     if (lines.count == 0) {
-        self.logsTextView.text = isRoblox ? @"No Roblox logs yet." : @"No logs yet.";
+        NSString *emptyMsg = isRoblox ? @"No Roblox logs yet." : @"No logs yet.";
+        self.logsTextView.attributedText = [[NSAttributedString alloc] initWithString:emptyMsg attributes:@{
+            NSFontAttributeName: font,
+            NSForegroundColorAttributeName: ovrGrayColor()
+        }];
         return;
     }
-    self.logsTextView.text = [lines componentsJoinedByString:@"\n"];
+    NSMutableParagraphStyle *para = [[NSMutableParagraphStyle alloc] init];
+    para.lineSpacing = 3.0;
+    NSMutableAttributedString *attr = [[NSMutableAttributedString alloc] init];
+    for (NSUInteger i = 0; i < lines.count; i++) {
+        NSString *line = lines[i];
+        UIColor *bodyColor = ovrLogColorForLine(line, isRoblox);
+        NSRange closeBracket = [line rangeOfString:@"] "];
+        if (i > 0) {
+            [attr appendAttributedString:[[NSAttributedString alloc] initWithString:@"\n" attributes:@{
+                NSFontAttributeName: font,
+                NSParagraphStyleAttributeName: para
+            }]];
+        }
+        if ([line hasPrefix:@"["] && closeBracket.location != NSNotFound && closeBracket.location <= 12) {
+            NSString *ts = [line substringToIndex:closeBracket.location + 2];
+            NSString *body = [line substringFromIndex:closeBracket.location + 2];
+            [attr appendAttributedString:[[NSAttributedString alloc] initWithString:ts attributes:@{
+                NSFontAttributeName: font,
+                NSForegroundColorAttributeName: ovrGrayColor(),
+                NSParagraphStyleAttributeName: para
+            }]];
+            [attr appendAttributedString:[[NSAttributedString alloc] initWithString:body attributes:@{
+                NSFontAttributeName: font,
+                NSForegroundColorAttributeName: bodyColor,
+                NSParagraphStyleAttributeName: para
+            }]];
+        } else {
+            [attr appendAttributedString:[[NSAttributedString alloc] initWithString:line attributes:@{
+                NSFontAttributeName: font,
+                NSForegroundColorAttributeName: bodyColor,
+                NSParagraphStyleAttributeName: para
+            }]];
+        }
+    }
+    self.logsTextView.attributedText = attr;
     NSUInteger len = self.logsTextView.text.length;
     if (len > 0) {
         [self.logsTextView scrollRangeToVisible:NSMakeRange(len - 1, 1)];
@@ -1376,7 +1473,7 @@ static NSAttributedString *highlightLuaSource(NSString *src, BOOL enabled, CGFlo
     [logo setImage:[self sfSymbol:@"terminal" size:17] forState:UIControlStateNormal];
     logo.hidden = YES;
 
-    NSDictionary *pos = [[NSUserDefaults standardUserDefaults] dictionaryForKey:@"override-logo-pos"];
+    NSDictionary *pos = [[NSUserDefaults standardUserDefaults] dictionaryForKey:@"aetheric-logo-pos"];
     CGFloat x = pos ? [pos[@"x"] floatValue] : (self.view.bounds.size.width - 62);
     CGFloat y = pos ? [pos[@"y"] floatValue] : ((self.view.bounds.size.height - 48) / 2.0);
     x = MAX(12, MIN(x, MAX(12, self.view.bounds.size.width - 60)));
@@ -1594,6 +1691,8 @@ static NSAttributedString *highlightLuaSource(NSString *src, BOOL enabled, CGFlo
         self.mainTrailingConstraint.constant = 0;
     }
 
+    self.brandLabel.hidden = self.compactMode;
+
     for (UIButton *b in self.navButtons) {
         if (self.compactMode) {
             b.contentHorizontalAlignment = UIControlContentHorizontalAlignmentCenter;
@@ -1698,7 +1797,7 @@ static NSAttributedString *highlightLuaSource(NSString *src, BOOL enabled, CGFlo
         [[NSUserDefaults standardUserDefaults] setObject:@{
             @"x": @(pan.view.frame.origin.x),
             @"y": @(pan.view.frame.origin.y)
-        } forKey:@"override-logo-pos"];
+        } forKey:@"aetheric-logo-pos"];
     }
 }
 
@@ -2268,7 +2367,7 @@ static NSAttributedString *highlightLuaSource(NSString *src, BOOL enabled, CGFlo
     if (self.onRunScript) {
         self.onRunScript(source ?: @"");
     } else {
-        NSLog(@"[Override] Execute: %@", source);
+        NSLog(@"[Aetheric] Execute: %@", source);
     }
 }
 
@@ -2414,7 +2513,7 @@ static void (^_onRunHandler)(NSString *) = nil;
         return;
     }
     NSString *line = [NSString stringWithFormat:@"[%@] %@", ovrTimestampString(), message];
-    NSLog(@"[Override] %@", message);
+    NSLog(@"[Aetheric] %@", message);
     @synchronized (ovrLogBuffer()) {
         [ovrLogBuffer() addObject:line];
         if (ovrLogBuffer().count > 400) {
@@ -2488,8 +2587,8 @@ static void (^_onRunHandler)(NSString *) = nil;
         _overlayWindow.hidden = NO;
     } @catch (NSException *ex) {
         NSString *log = [NSString stringWithFormat:@"setup exception: %@ | %@\n%@\n", ex.name, ex.reason, ex.callStackSymbols];
-        NSLog(@"[Override] %@", log);
-        [[OverrideVirtualFS shared] writeText:log atRelativePath:@"workspace/crash.log" error:nil];
+        NSLog(@"[Aetheric] %@", log);
+        [[AethericVirtualFS shared] writeText:log atRelativePath:@"workspace/crash.log" error:nil];
     }
 }
 

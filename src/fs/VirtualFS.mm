@@ -1,22 +1,22 @@
 #import "fs/VirtualFS.h"
 
-static NSString *const kAutoexecDisabledKey = @"override-vfs-autoexec-disabled";
+static NSString *const kAutoexecDisabledKey = @"aetheric-vfs-autoexec-disabled";
 
-@implementation OverrideVFSItem
+@implementation AethericVFSItem
 @end
 
-@interface OverrideVirtualFS ()
+@interface AethericVirtualFS ()
 @property (nonatomic, copy) NSString *baseRoot;
 @property (nonatomic, strong) NSMutableSet<NSString *> *disabledAutoexecSet;
 @end
 
-@implementation OverrideVirtualFS
+@implementation AethericVirtualFS
 
 + (instancetype)shared {
-    static OverrideVirtualFS *instance = nil;
+    static AethericVirtualFS *instance = nil;
     static dispatch_once_t onceToken;
     dispatch_once(&onceToken, ^{
-        instance = [[OverrideVirtualFS alloc] init];
+        instance = [[AethericVirtualFS alloc] init];
     });
     return instance;
 }
@@ -26,7 +26,7 @@ static NSString *const kAutoexecDisabledKey = @"override-vfs-autoexec-disabled";
     if (self) {
         NSArray<NSString *> *docs = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES);
         NSString *docsDir = docs.firstObject ?: NSTemporaryDirectory();
-        _baseRoot = [[docsDir stringByAppendingPathComponent:@"Override"] stringByStandardizingPath];
+        _baseRoot = [[docsDir stringByAppendingPathComponent:@"Aetheric"] stringByStandardizingPath];
         NSArray<NSString *> *savedDisabled = [[NSUserDefaults standardUserDefaults] arrayForKey:kAutoexecDisabledKey];
         _disabledAutoexecSet = savedDisabled ? [NSMutableSet setWithArray:savedDisabled] : [NSMutableSet set];
         [self ensureDefaultFolders];
@@ -118,7 +118,7 @@ static NSString *const kAutoexecDisabledKey = @"override-vfs-autoexec-disabled";
     NSString *full = [self resolveWorkspacePath:relativePath];
     if (!full) {
         if (error) {
-            *error = [NSError errorWithDomain:@"OverrideVFS" code:1 userInfo:@{NSLocalizedDescriptionKey: @"Invalid path"}];
+            *error = [NSError errorWithDomain:@"AethericVFS" code:1 userInfo:@{NSLocalizedDescriptionKey: @"Invalid path"}];
         }
         return nil;
     }
@@ -129,7 +129,7 @@ static NSString *const kAutoexecDisabledKey = @"override-vfs-autoexec-disabled";
     NSString *full = [self resolveWorkspacePath:relativePath];
     if (!full) {
         if (error) {
-            *error = [NSError errorWithDomain:@"OverrideVFS" code:1 userInfo:@{NSLocalizedDescriptionKey: @"Invalid path"}];
+            *error = [NSError errorWithDomain:@"AethericVFS" code:1 userInfo:@{NSLocalizedDescriptionKey: @"Invalid path"}];
         }
         return NO;
     }
@@ -144,7 +144,7 @@ static NSString *const kAutoexecDisabledKey = @"override-vfs-autoexec-disabled";
     NSString *full = [self resolveWorkspacePath:relativePath];
     if (!full) {
         if (error) {
-            *error = [NSError errorWithDomain:@"OverrideVFS" code:1 userInfo:@{NSLocalizedDescriptionKey: @"Invalid path"}];
+            *error = [NSError errorWithDomain:@"AethericVFS" code:1 userInfo:@{NSLocalizedDescriptionKey: @"Invalid path"}];
         }
         return NO;
     }
@@ -155,7 +155,7 @@ static NSString *const kAutoexecDisabledKey = @"override-vfs-autoexec-disabled";
     NSFileHandle *fh = [NSFileHandle fileHandleForUpdatingAtPath:full];
     if (!fh) {
         if (error) {
-            *error = [NSError errorWithDomain:@"OverrideVFS" code:2 userInfo:@{NSLocalizedDescriptionKey: @"Failed to open file"}];
+            *error = [NSError errorWithDomain:@"AethericVFS" code:2 userInfo:@{NSLocalizedDescriptionKey: @"Failed to open file"}];
         }
         return NO;
     }
@@ -169,7 +169,7 @@ static NSString *const kAutoexecDisabledKey = @"override-vfs-autoexec-disabled";
     NSString *full = [self resolveWorkspacePath:relativePath];
     if (!full) {
         if (error) {
-            *error = [NSError errorWithDomain:@"OverrideVFS" code:1 userInfo:@{NSLocalizedDescriptionKey: @"Invalid path"}];
+            *error = [NSError errorWithDomain:@"AethericVFS" code:1 userInfo:@{NSLocalizedDescriptionKey: @"Invalid path"}];
         }
         return NO;
     }
@@ -180,7 +180,7 @@ static NSString *const kAutoexecDisabledKey = @"override-vfs-autoexec-disabled";
     NSString *full = [self resolveWorkspacePath:relativePath];
     if (!full || ![self isFileAtWorkspacePath:relativePath]) {
         if (error) {
-            *error = [NSError errorWithDomain:@"OverrideVFS" code:3 userInfo:@{NSLocalizedDescriptionKey: @"File not found"}];
+            *error = [NSError errorWithDomain:@"AethericVFS" code:3 userInfo:@{NSLocalizedDescriptionKey: @"File not found"}];
         }
         return NO;
     }
@@ -191,7 +191,7 @@ static NSString *const kAutoexecDisabledKey = @"override-vfs-autoexec-disabled";
     NSString *full = [self resolveWorkspacePath:relativePath];
     if (!full || [full isEqualToString:self.workspaceDirectory] || ![self isFolderAtWorkspacePath:relativePath]) {
         if (error) {
-            *error = [NSError errorWithDomain:@"OverrideVFS" code:4 userInfo:@{NSLocalizedDescriptionKey: @"Folder not found"}];
+            *error = [NSError errorWithDomain:@"AethericVFS" code:4 userInfo:@{NSLocalizedDescriptionKey: @"Folder not found"}];
         }
         return NO;
     }
@@ -227,7 +227,7 @@ static NSString *const kAutoexecDisabledKey = @"override-vfs-autoexec-disabled";
            [clean isEqualToString:@"workspace"];
 }
 
-- (NSArray<OverrideVFSItem *> *)listItemsAtRelativeFolder:(NSString *)relativeFolder {
+- (NSArray<AethericVFSItem *> *)listItemsAtRelativeFolder:(NSString *)relativeFolder {
     [self ensureDefaultFolders];
     NSString *cleanFolder = [self sanitizeRelative:relativeFolder ?: @""];
     NSString *fullDir = [self resolveRootPath:cleanFolder];
@@ -240,7 +240,7 @@ static NSString *const kAutoexecDisabledKey = @"override-vfs-autoexec-disabled";
         return @[];
     }
 
-    NSMutableArray<OverrideVFSItem *> *items = [NSMutableArray arrayWithCapacity:names.count];
+    NSMutableArray<AethericVFSItem *> *items = [NSMutableArray arrayWithCapacity:names.count];
     for (NSString *name in names) {
         if ([name hasPrefix:@"."]) {
             continue;
@@ -256,7 +256,7 @@ static NSString *const kAutoexecDisabledKey = @"override-vfs-autoexec-disabled";
         [fm fileExistsAtPath:full isDirectory:&isDir];
         NSDictionary *attrs = [fm attributesOfItemAtPath:full error:nil];
 
-        OverrideVFSItem *item = [[OverrideVFSItem alloc] init];
+        AethericVFSItem *item = [[AethericVFSItem alloc] init];
         item.name = name;
         item.relativePath = rel;
         item.isDirectory = isDir;
@@ -265,7 +265,7 @@ static NSString *const kAutoexecDisabledKey = @"override-vfs-autoexec-disabled";
         [items addObject:item];
     }
 
-    [items sortUsingComparator:^NSComparisonResult(OverrideVFSItem *a, OverrideVFSItem *b) {
+    [items sortUsingComparator:^NSComparisonResult(AethericVFSItem *a, AethericVFSItem *b) {
         if (a.isDirectory != b.isDirectory) {
             return a.isDirectory ? NSOrderedAscending : NSOrderedDescending;
         }
@@ -295,7 +295,7 @@ static NSString *const kAutoexecDisabledKey = @"override-vfs-autoexec-disabled";
     NSString *full = [self resolveRootPath:relativePath];
     if (!full || [self isProtectedRootFolder:relativePath]) {
         if (error) {
-            *error = [NSError errorWithDomain:@"OverrideVFS" code:1 userInfo:@{NSLocalizedDescriptionKey: @"Invalid target path"}];
+            *error = [NSError errorWithDomain:@"AethericVFS" code:1 userInfo:@{NSLocalizedDescriptionKey: @"Invalid target path"}];
         }
         return NO;
     }
@@ -311,14 +311,14 @@ static NSString *const kAutoexecDisabledKey = @"override-vfs-autoexec-disabled";
     NSString *clean = [self sanitizeRelative:relativePath];
     if ([clean rangeOfString:@"/"].location == NSNotFound) {
         if (error) {
-            *error = [NSError errorWithDomain:@"OverrideVFS" code:5 userInfo:@{NSLocalizedDescriptionKey: @"Create folders inside scripts, autoexec, or workspace"}];
+            *error = [NSError errorWithDomain:@"AethericVFS" code:5 userInfo:@{NSLocalizedDescriptionKey: @"Create folders inside scripts, autoexec, or workspace"}];
         }
         return NO;
     }
     NSString *full = [self resolveRootPath:clean];
     if (!full) {
         if (error) {
-            *error = [NSError errorWithDomain:@"OverrideVFS" code:1 userInfo:@{NSLocalizedDescriptionKey: @"Invalid folder path"}];
+            *error = [NSError errorWithDomain:@"AethericVFS" code:1 userInfo:@{NSLocalizedDescriptionKey: @"Invalid folder path"}];
         }
         return NO;
     }
@@ -328,14 +328,14 @@ static NSString *const kAutoexecDisabledKey = @"override-vfs-autoexec-disabled";
 - (BOOL)deleteAtRelativePath:(NSString *)relativePath error:(NSError **)error {
     if ([self isProtectedRootFolder:relativePath]) {
         if (error) {
-            *error = [NSError errorWithDomain:@"OverrideVFS" code:6 userInfo:@{NSLocalizedDescriptionKey: @"Default folders cannot be deleted"}];
+            *error = [NSError errorWithDomain:@"AethericVFS" code:6 userInfo:@{NSLocalizedDescriptionKey: @"Default folders cannot be deleted"}];
         }
         return NO;
     }
     NSString *full = [self resolveRootPath:relativePath];
     if (!full) {
         if (error) {
-            *error = [NSError errorWithDomain:@"OverrideVFS" code:1 userInfo:@{NSLocalizedDescriptionKey: @"Invalid path"}];
+            *error = [NSError errorWithDomain:@"AethericVFS" code:1 userInfo:@{NSLocalizedDescriptionKey: @"Invalid path"}];
         }
         return NO;
     }
@@ -345,14 +345,14 @@ static NSString *const kAutoexecDisabledKey = @"override-vfs-autoexec-disabled";
 - (BOOL)renameRelativePath:(NSString *)relativePath toName:(NSString *)newName error:(NSError **)error {
     if ([self isProtectedRootFolder:relativePath]) {
         if (error) {
-            *error = [NSError errorWithDomain:@"OverrideVFS" code:6 userInfo:@{NSLocalizedDescriptionKey: @"Default folders cannot be renamed"}];
+            *error = [NSError errorWithDomain:@"AethericVFS" code:6 userInfo:@{NSLocalizedDescriptionKey: @"Default folders cannot be renamed"}];
         }
         return NO;
     }
     NSString *cleanNew = [[newName stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]] stringByReplacingOccurrencesOfString:@"/" withString:@"_"];
     if (cleanNew.length == 0 || [cleanNew isEqualToString:@"."] || [cleanNew isEqualToString:@".."]) {
         if (error) {
-            *error = [NSError errorWithDomain:@"OverrideVFS" code:7 userInfo:@{NSLocalizedDescriptionKey: @"Invalid name"}];
+            *error = [NSError errorWithDomain:@"AethericVFS" code:7 userInfo:@{NSLocalizedDescriptionKey: @"Invalid name"}];
         }
         return NO;
     }

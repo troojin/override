@@ -1,5 +1,5 @@
-#include "runtime/env/OverrideEnvAPI.h"
-#include "runtime/env/OverrideEnvInternal.h"
+#include "runtime/env/AethericEnvAPI.h"
+#include "runtime/env/AethericEnvInternal.h"
 
 #import <CommonCrypto/CommonDigest.h>
 #import <Foundation/Foundation.h>
@@ -17,7 +17,7 @@
 #include <unordered_set>
 #include <vector>
 
-OverrideLuaAPI gEnvLua = {};
+AethericLuaAPI gEnvLua = {};
 bool gEnvRegistered = false;
 int gGenvRef = 0;
 int gRenvRef = 0;
@@ -36,6 +36,7 @@ struct SavedClosureSnapshot {
     void *origCont = nullptr;
     void *origF = nullptr;
     void *origProto = nullptr;
+    void *origGlobalState = nullptr;
 };
 
 struct OthFrame {
@@ -43,7 +44,7 @@ struct OthFrame {
     int rootRef = 0;
 };
 
-struct DebugOverrideEntry {
+struct DebugAethericEntry {
     bool hasName = false;
     bool hasLine = false;
     bool hasSource = false;
@@ -56,10 +57,10 @@ static os_unfair_lock gEnvStateLock = OS_UNFAIR_LOCK_INIT;
 static std::unordered_map<const void *, SavedClosureSnapshot> gHookedClosures;
 static std::unordered_set<const void *> gExecutorClosures;
 static std::unordered_map<const void *, int> gNewCClosures;
-static std::unordered_map<const void *, DebugOverrideEntry> gDebugOverrides;
+static std::unordered_map<const void *, DebugAethericEntry> gDebugAetherics;
 static std::unordered_map<lua_State *, std::vector<OthFrame>> gOthStacks;
 
-static const char *readCClosureDebugName(const void *rawPtr, const OverrideOffsets::VersionOffsets *off) {
+static const char *readCClosureDebugName(const void *rawPtr, const AethericOffsets::VersionOffsets *off) {
     if (!rawPtr) {
         return nullptr;
     }
@@ -78,7 +79,7 @@ static void initSelfImageRange(void) {
         return;
     }
     Dl_info info = {};
-    if (dladdr(reinterpret_cast<const void *>(&OverrideRegisterEnvAPI), &info) && info.dli_fbase) {
+    if (dladdr(reinterpret_cast<const void *>(&AethericRegisterEnvAPI), &info) && info.dli_fbase) {
         gSelfImageStart = reinterpret_cast<uintptr_t>(info.dli_fbase);
         gSelfImageEnd = gSelfImageStart + 0x2000000ULL;
     }
@@ -107,8 +108,8 @@ static void *currentRunningClosure(lua_State *L) {
     if (!ci) {
         return nullptr;
     }
-    auto *funcTv = *reinterpret_cast<OverrideTValue **>(ci + off->callInfoFunc);
-    if (!funcTv || funcTv->tt != OVERRIDE_LUA_TFUNCTION) {
+    auto *funcTv = *reinterpret_cast<AethericTValue **>(ci + off->callInfoFunc);
+    if (!funcTv || funcTv->tt != AETHERIC_LUA_TFUNCTION) {
         return nullptr;
     }
     return reinterpret_cast<void *>(funcTv->value);
@@ -138,14 +139,14 @@ static int newcclosureEntry(lua_State *L) {
         if (nup < 1) {
             return envRaiseError(L, "newcclosure missing target upvalue");
         }
-        auto *upv = reinterpret_cast<OverrideTValue *>(cl + off->closureCUpvals);
+        auto *upv = reinterpret_cast<AethericTValue *>(cl + off->closureCUpvals);
         envPushValueOrNil(L, &upv[0]);
     }
     gEnvLua.insert(L, 1);
     void *funcPtr = gEnvLua.toobject(L, 1);
-    gEnvLua.luaD_call(L, funcPtr, OVERRIDE_LUA_MULTRET, 1);
+    gEnvLua.luaD_call(L, funcPtr, AETHERIC_LUA_MULTRET, 1);
     uint8_t st = *reinterpret_cast<uint8_t *>(reinterpret_cast<uint8_t *>(L) + off->luaStateStatus);
-    if (st == OVERRIDE_LUA_YIELD || st == OVERRIDE_LUA_BREAK) {
+    if (st == AETHERIC_LUA_YIELD || st == AETHERIC_LUA_BREAK) {
         return -1;
     }
     return gEnvLua.gettop(L);
@@ -154,22 +155,32 @@ static int newcclosureEntry(lua_State *L) {
 static int hookedCClosureEntry(lua_State *L) {
     const auto *off = gEnvLua.offsets;
     void *cl = currentRunningClosure(L);
+    void *curGlobal = *reinterpret_cast<void **>(reinterpret_cast<uint8_t *>(L) + off->luaStateGlobal);
     int hookRef = 0;
+    void *origGlobal = nullptr;
+    void *origF = nullptr;
+    uint8_t origIsC = 0;
     os_unfair_lock_lock(&gEnvStateLock);
     auto it = gHookedClosures.find(cl);
     if (it != gHookedClosures.end()) {
         hookRef = it->second.hookRef;
+        origGlobal = it->second.origGlobalState;
+        origF = it->second.origF;
+        origIsC = it->second.origIsC;
     }
     os_unfair_lock_unlock(&gEnvStateLock);
+    if (origGlobal && curGlobal != origGlobal && origIsC && origF) {
+        return reinterpret_cast<lua_CFunction>(origF)(L);
+    }
     if (hookRef == 0) {
         return envRaiseError(L, "hooked closure missing replacement");
     }
     gEnvLua.getref(L, hookRef);
     gEnvLua.insert(L, 1);
     void *funcPtr = gEnvLua.toobject(L, 1);
-    gEnvLua.luaD_call(L, funcPtr, OVERRIDE_LUA_MULTRET, 1);
+    gEnvLua.luaD_call(L, funcPtr, AETHERIC_LUA_MULTRET, 1);
     uint8_t st = *reinterpret_cast<uint8_t *>(reinterpret_cast<uint8_t *>(L) + off->luaStateStatus);
-    if (st == OVERRIDE_LUA_YIELD || st == OVERRIDE_LUA_BREAK) {
+    if (st == AETHERIC_LUA_YIELD || st == AETHERIC_LUA_BREAK) {
         return -1;
     }
     return gEnvLua.gettop(L);
@@ -177,12 +188,12 @@ static int hookedCClosureEntry(lua_State *L) {
 
 static void *getHookTrampolineClosure(lua_State *L) {
     if (gHookTrampolineProtoRef == 0) {
-        static const char kShimSrc[] = "return function(...) return _OVERRIDE_HOOK_TARGET(...) end";
-        if (gEnvLua.compile_and_load(L, kShimSrc, sizeof(kShimSrc) - 1, "=OverrideHookShim") != 0) {
+        static const char kShimSrc[] = "return function(...) return _AETHERIC_HOOK_TARGET(...) end";
+        if (gEnvLua.compile_and_load(L, kShimSrc, sizeof(kShimSrc) - 1, "=AethericHookShim") != 0) {
             gEnvLua.settop(L, -2);
             return nullptr;
         }
-        gEnvLua.set_proto_caps(L, -1, &OVERRIDE_FULL_CAPS);
+        gEnvLua.set_proto_caps(L, -1, &AETHERIC_FULL_CAPS);
         if (envSafePCall(L, 0, 1, 0) != 0) {
             gEnvLua.settop(L, -2);
             return nullptr;
@@ -191,8 +202,8 @@ static void *getHookTrampolineClosure(lua_State *L) {
         gEnvLua.settop(L, -2);
     }
     gEnvLua.getref(L, gHookTrampolineProtoRef);
-    OverrideTValue *tv = reinterpret_cast<OverrideTValue *>(gEnvLua.toobject(L, -1));
-    void *res = (tv && tv->tt == OVERRIDE_LUA_TFUNCTION) ? reinterpret_cast<void *>(tv->value) : nullptr;
+    AethericTValue *tv = reinterpret_cast<AethericTValue *>(gEnvLua.toobject(L, -1));
+    void *res = (tv && tv->tt == AETHERIC_LUA_TFUNCTION) ? reinterpret_cast<void *>(tv->value) : nullptr;
     gEnvLua.settop(L, -2);
     return res;
 }
@@ -201,8 +212,8 @@ static void restoreClosureFromSnapshot(lua_State *L, void *targetCl, const Saved
     const auto *off = gEnvLua.offsets;
     uint8_t *dst = reinterpret_cast<uint8_t *>(targetCl);
     gEnvLua.getref(L, snap.origRef);
-    OverrideTValue *origTv = reinterpret_cast<OverrideTValue *>(gEnvLua.toobject(L, -1));
-    uint8_t *src = (origTv && origTv->tt == OVERRIDE_LUA_TFUNCTION) ? reinterpret_cast<uint8_t *>(origTv->value) : nullptr;
+    AethericTValue *origTv = reinterpret_cast<AethericTValue *>(gEnvLua.toobject(L, -1));
+    uint8_t *src = (origTv && origTv->tt == AETHERIC_LUA_TFUNCTION) ? reinterpret_cast<uint8_t *>(origTv->value) : nullptr;
     *reinterpret_cast<uint8_t *>(dst + off->closureIsC) = snap.origIsC;
     *reinterpret_cast<uint8_t *>(dst + off->closureNupvalues) = snap.origNup;
     *reinterpret_cast<uint8_t *>(dst + off->closureStacksize) = snap.origStack;
@@ -213,8 +224,8 @@ static void restoreClosureFromSnapshot(lua_State *L, void *targetCl, const Saved
         *reinterpret_cast<void **>(dst + off->closureF) = snap.origF;
         if (src) {
             for (uint8_t i = 0; i < snap.origNup; i++) {
-                auto *dUp = reinterpret_cast<OverrideTValue *>(dst + off->closureCUpvals) + i;
-                auto *sUp = reinterpret_cast<OverrideTValue *>(src + off->closureCUpvals) + i;
+                auto *dUp = reinterpret_cast<AethericTValue *>(dst + off->closureCUpvals) + i;
+                auto *sUp = reinterpret_cast<AethericTValue *>(src + off->closureCUpvals) + i;
                 *dUp = *sUp;
             }
         }
@@ -222,8 +233,8 @@ static void restoreClosureFromSnapshot(lua_State *L, void *targetCl, const Saved
         *reinterpret_cast<void **>(dst + off->closureP) = snap.origProto;
         if (src) {
             for (uint8_t i = 0; i < snap.origNup; i++) {
-                auto *dUp = reinterpret_cast<OverrideTValue *>(dst + off->closureLUprefs) + i;
-                auto *sUp = reinterpret_cast<OverrideTValue *>(src + off->closureLUprefs) + i;
+                auto *dUp = reinterpret_cast<AethericTValue *>(dst + off->closureLUprefs) + i;
+                auto *sUp = reinterpret_cast<AethericTValue *>(src + off->closureLUprefs) + i;
                 *dUp = *sUp;
             }
         }
@@ -234,14 +245,14 @@ static void restoreClosureFromSnapshot(lua_State *L, void *targetCl, const Saved
 static void *resolveClosureOrLevel(lua_State *L, int idx, int *outLevel = nullptr) {
     const auto *off = gEnvLua.offsets;
     int t = gEnvLua.type(L, idx);
-    if (t == OVERRIDE_LUA_TFUNCTION) {
+    if (t == AETHERIC_LUA_TFUNCTION) {
         if (outLevel) {
             *outLevel = -1;
         }
-        auto *tv = reinterpret_cast<OverrideTValue *>(gEnvLua.toobject(L, idx));
+        auto *tv = reinterpret_cast<AethericTValue *>(gEnvLua.toobject(L, idx));
         return tv ? reinterpret_cast<void *>(tv->value) : nullptr;
     }
-    if (t == OVERRIDE_LUA_TNUMBER) {
+    if (t == AETHERIC_LUA_TNUMBER) {
         int isnum = 0;
         int level = gEnvLua.tointegerx(L, idx, &isnum);
         if (!isnum || level < 0) {
@@ -257,8 +268,8 @@ static void *resolveClosureOrLevel(lua_State *L, int idx, int *outLevel = nullpt
             *outLevel = level;
         }
         uint8_t *targetCi = ci - level * static_cast<ptrdiff_t>(off->callInfoStride);
-        auto *funcTv = *reinterpret_cast<OverrideTValue **>(targetCi + off->callInfoFunc);
-        if (!funcTv || funcTv->tt != OVERRIDE_LUA_TFUNCTION) {
+        auto *funcTv = *reinterpret_cast<AethericTValue **>(targetCi + off->callInfoFunc);
+        if (!funcTv || funcTv->tt != AETHERIC_LUA_TFUNCTION) {
             return nullptr;
         }
         return reinterpret_cast<void *>(funcTv->value);
@@ -300,20 +311,20 @@ static void hashProtoRecursive(CC_SHA512_CTX *ctx, const uint8_t *proto) {
     }
 
     int32_t sizek = *reinterpret_cast<const int32_t *>(proto + off->protoSizeK);
-    const OverrideTValue *k = *reinterpret_cast<const OverrideTValue *const *>(proto + off->protoK);
+    const AethericTValue *k = *reinterpret_cast<const AethericTValue *const *>(proto + off->protoK);
     CC_SHA384_Update(ctx, &sizek, sizeof(sizek));
     if (k && sizek > 0) {
         for (int32_t i = 0; i < sizek; i++) {
             int32_t tt = k[i].tt;
             CC_SHA384_Update(ctx, &tt, sizeof(tt));
-            if (tt == OVERRIDE_LUA_TBOOLEAN) {
+            if (tt == AETHERIC_LUA_TBOOLEAN) {
                 uint32_t b = static_cast<uint32_t>(k[i].value & 1);
                 CC_SHA384_Update(ctx, &b, sizeof(b));
-            } else if (tt == OVERRIDE_LUA_TNUMBER) {
+            } else if (tt == AETHERIC_LUA_TNUMBER) {
                 CC_SHA384_Update(ctx, &k[i].value, sizeof(uint64_t));
-            } else if (tt == OVERRIDE_LUA_TVECTOR) {
+            } else if (tt == AETHERIC_LUA_TVECTOR) {
                 CC_SHA384_Update(ctx, &k[i].value, 12);
-            } else if (tt == OVERRIDE_LUA_TSTRING) {
+            } else if (tt == AETHERIC_LUA_TSTRING) {
                 const uint8_t *ts = reinterpret_cast<const uint8_t *>(k[i].value);
                 if (ts) {
                     uint32_t slen = *reinterpret_cast<const uint32_t *>(ts + 0x14);
@@ -342,8 +353,8 @@ static int l_checkcaller(lua_State *L) {
 
 static int l_isourthread(lua_State *L) {
     lua_State *target = L;
-    if (gEnvLua.gettop(L) >= 1 && gEnvLua.type(L, 1) == OVERRIDE_LUA_TTHREAD) {
-        auto *tv = reinterpret_cast<OverrideTValue *>(gEnvLua.toobject(L, 1));
+    if (gEnvLua.gettop(L) >= 1 && gEnvLua.type(L, 1) == AETHERIC_LUA_TTHREAD) {
+        auto *tv = reinterpret_cast<AethericTValue *>(gEnvLua.toobject(L, 1));
         if (tv) {
             target = reinterpret_cast<lua_State *>(tv->value);
         }
@@ -379,7 +390,7 @@ static int l_getcallingscript(lua_State *L) {
 }
 
 static int l_iscclosure(lua_State *L) {
-    if (gEnvLua.type(L, 1) != OVERRIDE_LUA_TFUNCTION) {
+    if (gEnvLua.type(L, 1) != AETHERIC_LUA_TFUNCTION) {
         return envRaiseError(L, "expected function");
     }
     gEnvLua.pushboolean(L, gEnvLua.iscfunction(L, 1) ? 1 : 0);
@@ -387,7 +398,7 @@ static int l_iscclosure(lua_State *L) {
 }
 
 static int l_islclosure(lua_State *L) {
-    if (gEnvLua.type(L, 1) != OVERRIDE_LUA_TFUNCTION) {
+    if (gEnvLua.type(L, 1) != AETHERIC_LUA_TFUNCTION) {
         return envRaiseError(L, "expected function");
     }
     gEnvLua.pushboolean(L, gEnvLua.isLfunction(L, 1) ? 1 : 0);
@@ -395,32 +406,32 @@ static int l_islclosure(lua_State *L) {
 }
 
 static int l_isexecutorclosure(lua_State *L) {
-    if (gEnvLua.type(L, 1) != OVERRIDE_LUA_TFUNCTION) {
+    if (gEnvLua.type(L, 1) != AETHERIC_LUA_TFUNCTION) {
         gEnvLua.pushboolean(L, 0);
         return 1;
     }
-    auto *tv = reinterpret_cast<OverrideTValue *>(gEnvLua.toobject(L, 1));
+    auto *tv = reinterpret_cast<AethericTValue *>(gEnvLua.toobject(L, 1));
     void *cl = tv ? reinterpret_cast<void *>(tv->value) : nullptr;
     gEnvLua.pushboolean(L, envIsExecutorClosurePtr(cl) ? 1 : 0);
     return 1;
 }
 
 static int l_isnewcclosure(lua_State *L) {
-    if (gEnvLua.type(L, 1) != OVERRIDE_LUA_TFUNCTION) {
+    if (gEnvLua.type(L, 1) != AETHERIC_LUA_TFUNCTION) {
         gEnvLua.pushboolean(L, 0);
         return 1;
     }
-    auto *tv = reinterpret_cast<OverrideTValue *>(gEnvLua.toobject(L, 1));
+    auto *tv = reinterpret_cast<AethericTValue *>(gEnvLua.toobject(L, 1));
     void *cl = tv ? reinterpret_cast<void *>(tv->value) : nullptr;
     gEnvLua.pushboolean(L, envIsNewCClosurePtr(cl) ? 1 : 0);
     return 1;
 }
 
 static int l_clonefunction(lua_State *L) {
-    if (gEnvLua.type(L, 1) != OVERRIDE_LUA_TFUNCTION) {
+    if (gEnvLua.type(L, 1) != AETHERIC_LUA_TFUNCTION) {
         return envRaiseError(L, "expected function");
     }
-    auto *srcTv = reinterpret_cast<OverrideTValue *>(gEnvLua.toobject(L, 1));
+    auto *srcTv = reinterpret_cast<AethericTValue *>(gEnvLua.toobject(L, 1));
     uint8_t *srcCl = srcTv ? reinterpret_cast<uint8_t *>(srcTv->value) : nullptr;
     const auto *off = gEnvLua.offsets;
     if (srcCl && *reinterpret_cast<uint8_t *>(srcCl + off->closureIsC)) {
@@ -429,14 +440,24 @@ static int l_clonefunction(lua_State *L) {
         lua_CFunction cf = *reinterpret_cast<lua_CFunction *>(srcCl + off->closureF);
         lua_Continuation cont = *reinterpret_cast<lua_Continuation *>(srcCl + off->closureCont);
         void *rawDname = *reinterpret_cast<void **>(srcCl + off->closureDebugname);
+        if (cf == hookedCClosureEntry) {
+            os_unfair_lock_lock(&gEnvStateLock);
+            auto it = gHookedClosures.find(srcCl);
+            if (it != gHookedClosures.end() && it->second.origIsC && it->second.origF) {
+                cf = reinterpret_cast<lua_CFunction>(it->second.origF);
+                cont = reinterpret_cast<lua_Continuation>(it->second.origCont);
+                rawDname = it->second.origDebugname;
+            }
+            os_unfair_lock_unlock(&gEnvStateLock);
+        }
         const char *dnameStr = readCClosureDebugName(rawDname, off);
         for (uint8_t i = 0; i < nup; i++) {
-            auto *up = reinterpret_cast<OverrideTValue *>(srcCl + off->closureCUpvals) + i;
+            auto *up = reinterpret_cast<AethericTValue *>(srcCl + off->closureCUpvals) + i;
             envPushValueOrNil(L, up);
         }
         gEnvLua.pushcclosurek(L, cf, dnameStr, nup, cont);
-        auto *dstTv = reinterpret_cast<OverrideTValue *>(gEnvLua.toobject(L, -1));
-        if (dstTv && dstTv->tt == OVERRIDE_LUA_TFUNCTION) {
+        auto *dstTv = reinterpret_cast<AethericTValue *>(gEnvLua.toobject(L, -1));
+        if (dstTv && dstTv->tt == AETHERIC_LUA_TFUNCTION) {
             uint8_t *dstCl = reinterpret_cast<uint8_t *>(dstTv->value);
             *reinterpret_cast<void **>(dstCl + off->closureEnv) = env;
             if (envIsExecutorClosurePtr(srcCl)) {
@@ -450,15 +471,15 @@ static int l_clonefunction(lua_State *L) {
         return 1;
     }
     gEnvLua.clonefunction(L, 1);
-    auto *dstTv = reinterpret_cast<OverrideTValue *>(gEnvLua.toobject(L, -1));
-    if (dstTv && dstTv->tt == OVERRIDE_LUA_TFUNCTION && envIsExecutorClosurePtr(srcCl)) {
+    auto *dstTv = reinterpret_cast<AethericTValue *>(gEnvLua.toobject(L, -1));
+    if (dstTv && dstTv->tt == AETHERIC_LUA_TFUNCTION && envIsExecutorClosurePtr(srcCl)) {
         envMarkExecutorClosure(reinterpret_cast<void *>(dstTv->value));
     }
     return 1;
 }
 
 static int l_newcclosure(lua_State *L) {
-    if (gEnvLua.type(L, 1) != OVERRIDE_LUA_TFUNCTION) {
+    if (gEnvLua.type(L, 1) != AETHERIC_LUA_TFUNCTION) {
         return envRaiseError(L, "expected function");
     }
     if (gEnvLua.iscfunction(L, 1)) {
@@ -466,7 +487,7 @@ static int l_newcclosure(lua_State *L) {
         return 1;
     }
     const char *dname = "newcclosure";
-    if (gEnvLua.gettop(L) >= 2 && gEnvLua.type(L, 2) == OVERRIDE_LUA_TSTRING) {
+    if (gEnvLua.gettop(L) >= 2 && gEnvLua.type(L, 2) == AETHERIC_LUA_TSTRING) {
         dname = gEnvLua.tolstring(L, 2, nullptr);
     }
     gEnvLua.pushvalue(L, 1);
@@ -474,8 +495,8 @@ static int l_newcclosure(lua_State *L) {
     gEnvLua.settop(L, -2);
     gEnvLua.pushvalue(L, 1);
     gEnvLua.pushcclosurek(L, newcclosureEntry, dname, 1, newcclosureCont);
-    auto *tv = reinterpret_cast<OverrideTValue *>(gEnvLua.toobject(L, -1));
-    if (tv && tv->tt == OVERRIDE_LUA_TFUNCTION) {
+    auto *tv = reinterpret_cast<AethericTValue *>(gEnvLua.toobject(L, -1));
+    if (tv && tv->tt == AETHERIC_LUA_TFUNCTION) {
         void *cl = reinterpret_cast<void *>(tv->value);
         envMarkNewCClosurePtr(cl, targetRef);
         envMarkExecutorClosure(cl);
@@ -484,7 +505,7 @@ static int l_newcclosure(lua_State *L) {
 }
 
 static int l_newlclosure(lua_State *L) {
-    if (gEnvLua.type(L, 1) != OVERRIDE_LUA_TFUNCTION) {
+    if (gEnvLua.type(L, 1) != AETHERIC_LUA_TFUNCTION) {
         return envRaiseError(L, "expected function");
     }
     if (gEnvLua.isLfunction(L, 1)) {
@@ -495,26 +516,26 @@ static int l_newlclosure(lua_State *L) {
     if (gEnvLua.compile_and_load(L, kNewLSrc, sizeof(kNewLSrc) - 1, "=newlclosure") != 0) {
         return envRaiseError(L, "newlclosure compile failed");
     }
-    gEnvLua.set_proto_caps(L, -1, &OVERRIDE_FULL_CAPS);
+    gEnvLua.set_proto_caps(L, -1, &AETHERIC_FULL_CAPS);
     gEnvLua.pushvalue(L, 1);
     if (envSafePCall(L, 1, 1, 0) != 0) {
         const char *err = gEnvLua.tolstring(L, -1, nullptr);
         return envRaiseError(L, err ? err : "newlclosure failed");
     }
-    auto *tv = reinterpret_cast<OverrideTValue *>(gEnvLua.toobject(L, -1));
-    if (tv && tv->tt == OVERRIDE_LUA_TFUNCTION) {
+    auto *tv = reinterpret_cast<AethericTValue *>(gEnvLua.toobject(L, -1));
+    if (tv && tv->tt == AETHERIC_LUA_TFUNCTION) {
         envMarkExecutorClosure(reinterpret_cast<void *>(tv->value));
     }
     return 1;
 }
 
 static int performHookFunction(lua_State *L, int targetIdx, int hookIdx) {
-    if (gEnvLua.type(L, targetIdx) != OVERRIDE_LUA_TFUNCTION || gEnvLua.type(L, hookIdx) != OVERRIDE_LUA_TFUNCTION) {
+    if (gEnvLua.type(L, targetIdx) != AETHERIC_LUA_TFUNCTION || gEnvLua.type(L, hookIdx) != AETHERIC_LUA_TFUNCTION) {
         return envRaiseError(L, "hookfunction expects two functions");
     }
     const auto *off = gEnvLua.offsets;
-    auto *tTv = reinterpret_cast<OverrideTValue *>(gEnvLua.toobject(L, targetIdx));
-    auto *hTv = reinterpret_cast<OverrideTValue *>(gEnvLua.toobject(L, hookIdx));
+    auto *tTv = reinterpret_cast<AethericTValue *>(gEnvLua.toobject(L, targetIdx));
+    auto *hTv = reinterpret_cast<AethericTValue *>(gEnvLua.toobject(L, hookIdx));
     uint8_t *tCl = reinterpret_cast<uint8_t *>(tTv->value);
     uint8_t *hCl = reinterpret_cast<uint8_t *>(hTv->value);
     if (tCl == hCl) {
@@ -535,7 +556,7 @@ static int performHookFunction(lua_State *L, int targetIdx, int hookIdx) {
 
     if (restoringViaOld && hookOrigRefCheck != 0) {
         gEnvLua.getref(L, hookOrigRefCheck);
-        auto *chkTv = reinterpret_cast<OverrideTValue *>(gEnvLua.toobject(L, -1));
+        auto *chkTv = reinterpret_cast<AethericTValue *>(gEnvLua.toobject(L, -1));
         bool sameAsOrig = (chkTv && reinterpret_cast<void *>(chkTv->value) == hCl);
         gEnvLua.settop(L, -2);
         if (sameAsOrig) {
@@ -574,6 +595,7 @@ static int performHookFunction(lua_State *L, int targetIdx, int hookIdx) {
         snap.origNup = *reinterpret_cast<uint8_t *>(tCl + off->closureNupvalues);
         snap.origStack = *reinterpret_cast<uint8_t *>(tCl + off->closureStacksize);
         snap.origEnv = *reinterpret_cast<void **>(tCl + off->closureEnv);
+        snap.origGlobalState = *reinterpret_cast<void **>(reinterpret_cast<uint8_t *>(L) + off->luaStateGlobal);
         if (snap.origIsC) {
             snap.origDebugname = *reinterpret_cast<void **>(tCl + off->closureDebugname);
             snap.origCont = *reinterpret_cast<void **>(tCl + off->closureCont);
@@ -627,8 +649,8 @@ static int performHookFunction(lua_State *L, int targetIdx, int hookIdx) {
             *reinterpret_cast<void **>(tCl + off->closureEnv) = *reinterpret_cast<void **>(hCl + off->closureEnv);
             *reinterpret_cast<void **>(tCl + off->closureP) = *reinterpret_cast<void **>(hCl + off->closureP);
             for (uint8_t i = 0; i < hNup; i++) {
-                auto *dUp = reinterpret_cast<OverrideTValue *>(tCl + off->closureLUprefs) + i;
-                auto *sUp = reinterpret_cast<OverrideTValue *>(hCl + off->closureLUprefs) + i;
+                auto *dUp = reinterpret_cast<AethericTValue *>(tCl + off->closureLUprefs) + i;
+                auto *sUp = reinterpret_cast<AethericTValue *>(hCl + off->closureLUprefs) + i;
                 *dUp = *sUp;
             }
         } else {
@@ -638,16 +660,16 @@ static int performHookFunction(lua_State *L, int targetIdx, int hookIdx) {
             }
             gEnvLua.createtable(L, 0, 2);
             gEnvLua.pushvalue(L, hookIdx);
-            gEnvLua.rawsetfield(L, -2, "_OVERRIDE_HOOK_TARGET");
+            gEnvLua.rawsetfield(L, -2, "_AETHERIC_HOOK_TARGET");
             gEnvLua.createtable(L, 0, 1);
             gEnvLua.getref(L, gRenvRef ? gRenvRef : 0);
-            if (gEnvLua.type(L, -1) != OVERRIDE_LUA_TTABLE) {
+            if (gEnvLua.type(L, -1) != AETHERIC_LUA_TTABLE) {
                 gEnvLua.settop(L, -2);
-                gEnvLua.pushvalue(L, OVERRIDE_LUA_GLOBALSINDEX);
+                gEnvLua.pushvalue(L, AETHERIC_LUA_GLOBALSINDEX);
             }
             gEnvLua.setfield(L, -2, "__index");
             gEnvLua.setmetatable(L, -2);
-            auto *envTv = reinterpret_cast<OverrideTValue *>(gEnvLua.toobject(L, -1));
+            auto *envTv = reinterpret_cast<AethericTValue *>(gEnvLua.toobject(L, -1));
             void *envTbl = reinterpret_cast<void *>(envTv->value);
             *reinterpret_cast<uint8_t *>(tCl + off->closureStacksize) = *reinterpret_cast<uint8_t *>(shim + off->closureStacksize);
             *reinterpret_cast<uint8_t *>(tCl + off->closureNupvalues) = 0;
@@ -666,10 +688,10 @@ static int l_hookfunction(lua_State *L) {
 }
 
 static int l_restorefunction(lua_State *L) {
-    if (gEnvLua.type(L, 1) != OVERRIDE_LUA_TFUNCTION) {
+    if (gEnvLua.type(L, 1) != AETHERIC_LUA_TFUNCTION) {
         return envRaiseError(L, "expected function");
     }
-    auto *tv = reinterpret_cast<OverrideTValue *>(gEnvLua.toobject(L, 1));
+    auto *tv = reinterpret_cast<AethericTValue *>(gEnvLua.toobject(L, 1));
     void *tCl = tv ? reinterpret_cast<void *>(tv->value) : nullptr;
     SavedClosureSnapshot snap{};
     bool found = false;
@@ -698,11 +720,11 @@ static int l_restorefunction(lua_State *L) {
 }
 
 static int l_isfunctionhooked(lua_State *L) {
-    if (gEnvLua.type(L, 1) != OVERRIDE_LUA_TFUNCTION) {
+    if (gEnvLua.type(L, 1) != AETHERIC_LUA_TFUNCTION) {
         gEnvLua.pushboolean(L, 0);
         return 1;
     }
-    auto *tv = reinterpret_cast<OverrideTValue *>(gEnvLua.toobject(L, 1));
+    auto *tv = reinterpret_cast<AethericTValue *>(gEnvLua.toobject(L, 1));
     void *tCl = tv ? reinterpret_cast<void *>(tv->value) : nullptr;
     os_unfair_lock_lock(&gEnvStateLock);
     bool hooked = gHookedClosures.find(tCl) != gHookedClosures.end();
@@ -712,7 +734,7 @@ static int l_isfunctionhooked(lua_State *L) {
 }
 
 static int l_hookmetamethod(lua_State *L) {
-    if (gEnvLua.gettop(L) < 3 || gEnvLua.type(L, 2) != OVERRIDE_LUA_TSTRING || gEnvLua.type(L, 3) != OVERRIDE_LUA_TFUNCTION) {
+    if (gEnvLua.gettop(L) < 3 || gEnvLua.type(L, 2) != AETHERIC_LUA_TSTRING || gEnvLua.type(L, 3) != AETHERIC_LUA_TFUNCTION) {
         return envRaiseError(L, "hookmetamethod expects (object, metamethod, hook)");
     }
     if (!gEnvLua.getmetatable(L, 1)) {
@@ -720,7 +742,7 @@ static int l_hookmetamethod(lua_State *L) {
     }
     const char *mm = gEnvLua.tolstring(L, 2, nullptr);
     gEnvLua.rawgetfield(L, -1, mm);
-    if (gEnvLua.type(L, -1) != OVERRIDE_LUA_TFUNCTION) {
+    if (gEnvLua.type(L, -1) != AETHERIC_LUA_TFUNCTION) {
         return envRaiseError(L, "metamethod is not a function");
     }
     int origIdx = gEnvLua.gettop(L);
@@ -734,7 +756,7 @@ static int l_loadstring(lua_State *L) {
         return envRaiseError(L, "expected string");
     }
     const char *chunk = "=loadstring";
-    if (gEnvLua.gettop(L) >= 2 && gEnvLua.type(L, 2) == OVERRIDE_LUA_TSTRING) {
+    if (gEnvLua.gettop(L) >= 2 && gEnvLua.type(L, 2) == AETHERIC_LUA_TSTRING) {
         chunk = gEnvLua.tolstring(L, 2, nullptr);
     }
     if (gEnvLua.compile_and_load(L, src, len, chunk) != 0) {
@@ -742,9 +764,9 @@ static int l_loadstring(lua_State *L) {
         gEnvLua.insert(L, -2);
         return 2;
     }
-    gEnvLua.set_proto_caps(L, -1, &OVERRIDE_FULL_CAPS);
-    auto *tv = reinterpret_cast<OverrideTValue *>(gEnvLua.toobject(L, -1));
-    if (tv && tv->tt == OVERRIDE_LUA_TFUNCTION) {
+    gEnvLua.set_proto_caps(L, -1, &AETHERIC_FULL_CAPS);
+    auto *tv = reinterpret_cast<AethericTValue *>(gEnvLua.toobject(L, -1));
+    if (tv && tv->tt == AETHERIC_LUA_TFUNCTION) {
         envMarkExecutorClosure(reinterpret_cast<void *>(tv->value));
     }
     return 1;
@@ -761,43 +783,63 @@ static int l_getrenv(lua_State *L) {
 }
 
 static int l_getreg(lua_State *L) {
-    gEnvLua.pushvalue(L, OVERRIDE_LUA_REGISTRYINDEX);
+    gEnvLua.pushvalue(L, AETHERIC_LUA_REGISTRYINDEX);
     return 1;
 }
 
 struct GcCollectCtx {
-    lua_State *L;
+    uint8_t otherWhite;
     bool includeTables;
-    int tableIdx;
-    int count;
+    std::vector<std::pair<void *, uint8_t>> items;
 };
 
 static bool gcCollectVisitor(void *context, void *page, void *gco) {
     (void)page;
     auto *ctx = reinterpret_cast<GcCollectCtx *>(context);
-    const auto *off = gEnvLua.offsets;
     uint8_t *obj = reinterpret_cast<uint8_t *>(gco);
+    if ((obj[0] & ctx->otherWhite & 3) != 0) {
+        return false;
+    }
     uint8_t tt = obj[1];
-    if (tt == OVERRIDE_LUA_TFUNCTION || (ctx->includeTables && tt == OVERRIDE_LUA_TTABLE)) {
-        gEnvLua.pushnil(ctx->L);
-        auto *tv = reinterpret_cast<OverrideTValue *>(gEnvLua.toobject(ctx->L, -1));
-        tv->value = reinterpret_cast<uint64_t>(obj);
-        tv->extra = 0;
-        tv->tt = static_cast<int32_t>(tt);
-        (void)off;
-        gEnvLua.rawseti(ctx->L, ctx->tableIdx, ++ctx->count);
+    if (tt == AETHERIC_LUA_TFUNCTION || (ctx->includeTables && tt == AETHERIC_LUA_TTABLE)) {
+        ctx->items.emplace_back(obj, tt);
     }
     return false;
 }
 
-static int l_getgc(lua_State *L) {
-    bool includeTables = gEnvLua.gettop(L) >= 1 && gEnvLua.toboolean(L, 1) != 0;
-    gEnvLua.createtable(L, 256, 0);
-    int tblIdx = gEnvLua.gettop(L);
-    GcCollectCtx ctx{L, includeTables, tblIdx, 0};
+static void pushCollectedGcTable(lua_State *L, bool includeTables) {
+    const auto *off = gEnvLua.offsets;
+    uint8_t *gPtr = *reinterpret_cast<uint8_t **>(reinterpret_cast<uint8_t *>(L) + off->luaStateGlobal);
+    uint8_t curWhite = gPtr ? gPtr[0x58] : 0;
+    GcCollectCtx ctx{static_cast<uint8_t>(curWhite ^ 3), includeTables, {}};
+    ctx.items.reserve(512);
     if (gEnvLua.visitgco) {
         gEnvLua.visitgco(L, &ctx, gcCollectVisitor);
     }
+    uint8_t savedStopped = 0;
+    if (gPtr) {
+        savedStopped = gPtr[0x59];
+        gPtr[0x59] = 1;
+    }
+    gEnvLua.createtable(L, static_cast<int>(ctx.items.size()), 0);
+    int tblIdx = gEnvLua.gettop(L);
+    int idx = 0;
+    for (const auto &entry : ctx.items) {
+        gEnvLua.pushnil(L);
+        auto *tv = reinterpret_cast<AethericTValue *>(gEnvLua.toobject(L, -1));
+        tv->value = reinterpret_cast<uint64_t>(entry.first);
+        tv->extra = 0;
+        tv->tt = static_cast<int32_t>(entry.second);
+        gEnvLua.rawseti(L, tblIdx, ++idx);
+    }
+    if (gPtr) {
+        gPtr[0x59] = savedStopped;
+    }
+}
+
+static int l_getgc(lua_State *L) {
+    bool includeTables = gEnvLua.gettop(L) >= 1 && gEnvLua.toboolean(L, 1) != 0;
+    pushCollectedGcTable(L, includeTables);
     return 1;
 }
 
@@ -806,10 +848,10 @@ static bool tableMatchesPairs(lua_State *L, int candIdx, int pairsTblIdx) {
     while (gEnvLua.next(L, pairsTblIdx) != 0) {
         gEnvLua.pushvalue(L, -2);
         gEnvLua.rawget(L, candIdx);
-        OverrideTValue *got = reinterpret_cast<OverrideTValue *>(gEnvLua.toobject(L, -1));
-        OverrideTValue *want = reinterpret_cast<OverrideTValue *>(gEnvLua.toobject(L, -2));
+        AethericTValue *got = reinterpret_cast<AethericTValue *>(gEnvLua.toobject(L, -1));
+        AethericTValue *want = reinterpret_cast<AethericTValue *>(gEnvLua.toobject(L, -2));
         bool eq = (got && want && got->tt == want->tt && got->value == want->value);
-        if (eq && got->tt == OVERRIDE_LUA_TSTRING) {
+        if (eq && got->tt == AETHERIC_LUA_TSTRING) {
             size_t l1 = 0, l2 = 0;
             const char *s1 = gEnvLua.tolstring(L, -1, &l1);
             const char *s2 = gEnvLua.tolstring(L, -2, &l2);
@@ -829,7 +871,7 @@ static bool tableMatchesKeys(lua_State *L, int candIdx, int keysTblIdx) {
     while (gEnvLua.next(L, keysTblIdx) != 0) {
         gEnvLua.pushvalue(L, -1);
         gEnvLua.rawget(L, candIdx);
-        bool present = gEnvLua.type(L, -1) != OVERRIDE_LUA_TNIL;
+        bool present = gEnvLua.type(L, -1) != AETHERIC_LUA_TNIL;
         gEnvLua.settop(L, -3);
         if (!present) {
             gEnvLua.settop(L, -2);
@@ -840,7 +882,7 @@ static bool tableMatchesKeys(lua_State *L, int candIdx, int keysTblIdx) {
 }
 
 static int l_filtergc(lua_State *L) {
-    if (gEnvLua.gettop(L) < 2 || gEnvLua.type(L, 1) != OVERRIDE_LUA_TSTRING || gEnvLua.type(L, 2) != OVERRIDE_LUA_TTABLE) {
+    if (gEnvLua.gettop(L) < 2 || gEnvLua.type(L, 1) != AETHERIC_LUA_TSTRING || gEnvLua.type(L, 2) != AETHERIC_LUA_TTABLE) {
         return envRaiseError(L, "filtergc expects (filterType, options, returnOne?)");
     }
     const char *kind = gEnvLua.tolstring(L, 1, nullptr);
@@ -848,37 +890,36 @@ static int l_filtergc(lua_State *L) {
     bool wantFunc = (strcmp(kind, "function") == 0);
     bool returnOne = gEnvLua.gettop(L) >= 3 && gEnvLua.toboolean(L, 3) != 0;
 
-    gEnvLua.createtable(L, 256, 0);
+    pushCollectedGcTable(L, wantTable);
     int gcTbl = gEnvLua.gettop(L);
-    GcCollectCtx ctx{L, wantTable, gcTbl, 0};
-    gEnvLua.visitgco(L, &ctx, gcCollectVisitor);
+    int gcCount = static_cast<int>(gEnvLua.objlen(L, gcTbl));
 
     gEnvLua.createtable(L, 16, 0);
     int outTbl = gEnvLua.gettop(L);
     int outCount = 0;
 
     gEnvLua.getfield(L, 2, "KeyValuePairs");
-    int kvpIdx = gEnvLua.type(L, -1) == OVERRIDE_LUA_TTABLE ? gEnvLua.gettop(L) : 0;
+    int kvpIdx = gEnvLua.type(L, -1) == AETHERIC_LUA_TTABLE ? gEnvLua.gettop(L) : 0;
     gEnvLua.getfield(L, 2, "Keys");
-    int keysIdx = gEnvLua.type(L, -1) == OVERRIDE_LUA_TTABLE ? gEnvLua.gettop(L) : 0;
+    int keysIdx = gEnvLua.type(L, -1) == AETHERIC_LUA_TTABLE ? gEnvLua.gettop(L) : 0;
     gEnvLua.getfield(L, 2, "Values");
-    int valsIdx = gEnvLua.type(L, -1) == OVERRIDE_LUA_TTABLE ? gEnvLua.gettop(L) : 0;
+    int valsIdx = gEnvLua.type(L, -1) == AETHERIC_LUA_TTABLE ? gEnvLua.gettop(L) : 0;
     gEnvLua.getfield(L, 2, "Metatable");
-    int mtIdx = gEnvLua.type(L, -1) == OVERRIDE_LUA_TTABLE ? gEnvLua.gettop(L) : 0;
+    int mtIdx = gEnvLua.type(L, -1) == AETHERIC_LUA_TTABLE ? gEnvLua.gettop(L) : 0;
     gEnvLua.getfield(L, 2, "Name");
-    const char *wantName = gEnvLua.type(L, -1) == OVERRIDE_LUA_TSTRING ? gEnvLua.tolstring(L, -1, nullptr) : nullptr;
+    const char *wantName = gEnvLua.type(L, -1) == AETHERIC_LUA_TSTRING ? gEnvLua.tolstring(L, -1, nullptr) : nullptr;
     gEnvLua.getfield(L, 2, "IgnoreExecutor");
-    bool ignoreExec = gEnvLua.type(L, -1) != OVERRIDE_LUA_TNIL ? gEnvLua.toboolean(L, -1) != 0 : true;
+    bool ignoreExec = gEnvLua.type(L, -1) != AETHERIC_LUA_TNIL ? gEnvLua.toboolean(L, -1) != 0 : true;
     gEnvLua.getfield(L, 2, "Constants");
-    int constsIdx = gEnvLua.type(L, -1) == OVERRIDE_LUA_TTABLE ? gEnvLua.gettop(L) : 0;
+    int constsIdx = gEnvLua.type(L, -1) == AETHERIC_LUA_TTABLE ? gEnvLua.gettop(L) : 0;
 
     const auto *off = gEnvLua.offsets;
-    for (int i = 1; i <= ctx.count; i++) {
+    for (int i = 1; i <= gcCount; i++) {
         gEnvLua.rawgeti(L, gcTbl, i);
         int candIdx = gEnvLua.gettop(L);
         int ctype = gEnvLua.type(L, candIdx);
         bool matched = false;
-        if (wantTable && ctype == OVERRIDE_LUA_TTABLE) {
+        if (wantTable && ctype == AETHERIC_LUA_TTABLE) {
             matched = true;
             if (kvpIdx && !tableMatchesPairs(L, candIdx, kvpIdx)) {
                 matched = false;
@@ -890,10 +931,10 @@ static int l_filtergc(lua_State *L) {
                 gEnvLua.pushnil(L);
                 while (gEnvLua.next(L, valsIdx) != 0) {
                     bool foundVal = false;
-                    OverrideTValue *want = reinterpret_cast<OverrideTValue *>(gEnvLua.toobject(L, -1));
+                    AethericTValue *want = reinterpret_cast<AethericTValue *>(gEnvLua.toobject(L, -1));
                     gEnvLua.pushnil(L);
                     while (gEnvLua.next(L, candIdx) != 0) {
-                        OverrideTValue *got = reinterpret_cast<OverrideTValue *>(gEnvLua.toobject(L, -1));
+                        AethericTValue *got = reinterpret_cast<AethericTValue *>(gEnvLua.toobject(L, -1));
                         if (got && want && got->tt == want->tt && got->value == want->value) {
                             foundVal = true;
                             gEnvLua.settop(L, -3);
@@ -911,16 +952,16 @@ static int l_filtergc(lua_State *L) {
             }
             if (matched && mtIdx) {
                 if (gEnvLua.getmetatable(L, candIdx)) {
-                    auto *mtGot = reinterpret_cast<OverrideTValue *>(gEnvLua.toobject(L, -1));
-                    auto *mtWant = reinterpret_cast<OverrideTValue *>(gEnvLua.toobject(L, mtIdx));
+                    auto *mtGot = reinterpret_cast<AethericTValue *>(gEnvLua.toobject(L, -1));
+                    auto *mtWant = reinterpret_cast<AethericTValue *>(gEnvLua.toobject(L, mtIdx));
                     matched = (mtGot && mtWant && mtGot->value == mtWant->value);
                     gEnvLua.settop(L, -2);
                 } else {
                     matched = false;
                 }
             }
-        } else if (wantFunc && ctype == OVERRIDE_LUA_TFUNCTION) {
-            auto *tv = reinterpret_cast<OverrideTValue *>(gEnvLua.toobject(L, candIdx));
+        } else if (wantFunc && ctype == AETHERIC_LUA_TFUNCTION) {
+            auto *tv = reinterpret_cast<AethericTValue *>(gEnvLua.toobject(L, candIdx));
             uint8_t *cl = tv ? reinterpret_cast<uint8_t *>(tv->value) : nullptr;
             if (cl) {
                 bool isC = *reinterpret_cast<uint8_t *>(cl + off->closureIsC) != 0;
@@ -942,11 +983,11 @@ static int l_filtergc(lua_State *L) {
                     if (matched && constsIdx && !isC) {
                         uint8_t *p = *reinterpret_cast<uint8_t **>(cl + off->closureP);
                         int32_t sizek = p ? *reinterpret_cast<int32_t *>(p + off->protoSizeK) : 0;
-                        auto *k = p ? *reinterpret_cast<OverrideTValue **>(p + off->protoK) : nullptr;
+                        auto *k = p ? *reinterpret_cast<AethericTValue **>(p + off->protoK) : nullptr;
                         gEnvLua.pushnil(L);
                         while (gEnvLua.next(L, constsIdx) != 0) {
                             bool foundC = false;
-                            OverrideTValue *want = reinterpret_cast<OverrideTValue *>(gEnvLua.toobject(L, -1));
+                            AethericTValue *want = reinterpret_cast<AethericTValue *>(gEnvLua.toobject(L, -1));
                             for (int32_t ci = 0; ci < sizek && k; ci++) {
                                 if (k[ci].tt == want->tt && k[ci].value == want->value) {
                                     foundC = true;
@@ -997,7 +1038,7 @@ static int l_setrawmetatable(lua_State *L) {
         return envRaiseError(L, "expected two arguments");
     }
     int wasRo = 0;
-    if (gEnvLua.type(L, 1) == OVERRIDE_LUA_TTABLE) {
+    if (gEnvLua.type(L, 1) == AETHERIC_LUA_TTABLE) {
         wasRo = gEnvLua.getreadonly(L, 1);
         if (wasRo) {
             gEnvLua.setreadonly(L, 1, 0);
@@ -1013,7 +1054,7 @@ static int l_setrawmetatable(lua_State *L) {
 }
 
 static int l_isreadonly(lua_State *L) {
-    if (gEnvLua.type(L, 1) != OVERRIDE_LUA_TTABLE) {
+    if (gEnvLua.type(L, 1) != AETHERIC_LUA_TTABLE) {
         return envRaiseError(L, "expected table");
     }
     gEnvLua.pushboolean(L, gEnvLua.getreadonly(L, 1) ? 1 : 0);
@@ -1021,7 +1062,7 @@ static int l_isreadonly(lua_State *L) {
 }
 
 static int l_setreadonly(lua_State *L) {
-    if (gEnvLua.type(L, 1) != OVERRIDE_LUA_TTABLE) {
+    if (gEnvLua.type(L, 1) != AETHERIC_LUA_TTABLE) {
         return envRaiseError(L, "expected table");
     }
     int ro = gEnvLua.toboolean(L, 2) ? 1 : 0;
@@ -1030,7 +1071,7 @@ static int l_setreadonly(lua_State *L) {
 }
 
 static int l_makereadonly(lua_State *L) {
-    if (gEnvLua.type(L, 1) != OVERRIDE_LUA_TTABLE) {
+    if (gEnvLua.type(L, 1) != AETHERIC_LUA_TTABLE) {
         return envRaiseError(L, "expected table");
     }
     gEnvLua.setreadonly(L, 1, 1);
@@ -1039,7 +1080,7 @@ static int l_makereadonly(lua_State *L) {
 }
 
 static int l_makewritable(lua_State *L) {
-    if (gEnvLua.type(L, 1) != OVERRIDE_LUA_TTABLE) {
+    if (gEnvLua.type(L, 1) != AETHERIC_LUA_TTABLE) {
         return envRaiseError(L, "expected table");
     }
     gEnvLua.setreadonly(L, 1, 0);
@@ -1095,24 +1136,24 @@ static int l_setthreadidentity(lua_State *L) {
 }
 
 static int l_identifyexecutor(lua_State *L) {
-    gEnvLua.pushstring(L, "Override");
+    gEnvLua.pushstring(L, "Aetheric");
     gEnvLua.pushstring(L, "1.0.0");
     return 2;
 }
 
 static int l_gethwid(lua_State *L) {
     NSString *hwid = envPersistentHWID();
-    const char *cstr = hwid.UTF8String ?: "OVERRIDE-HWID";
+    const char *cstr = hwid.UTF8String ?: "AETHERIC-HWID";
     gEnvLua.pushstring(L, cstr);
     return 1;
 }
 
 static int l_getfunctionhash(lua_State *L) {
-    if (gEnvLua.type(L, 1) != OVERRIDE_LUA_TFUNCTION || gEnvLua.iscfunction(L, 1)) {
+    if (gEnvLua.type(L, 1) != AETHERIC_LUA_TFUNCTION || gEnvLua.iscfunction(L, 1)) {
         return envRaiseError(L, "getfunctionhash requires a Lua function");
     }
     const auto *off = gEnvLua.offsets;
-    auto *tv = reinterpret_cast<OverrideTValue *>(gEnvLua.toobject(L, 1));
+    auto *tv = reinterpret_cast<AethericTValue *>(gEnvLua.toobject(L, 1));
     uint8_t *cl = tv ? reinterpret_cast<uint8_t *>(tv->value) : nullptr;
     uint8_t *proto = cl ? *reinterpret_cast<uint8_t **>(cl + off->closureP) : nullptr;
     if (!proto) {
@@ -1149,7 +1190,7 @@ static int l_debug_getconstant(lua_State *L) {
     if (!isnum || idx < 1 || idx > sizek) {
         return envRaiseError(L, "constant index out of range");
     }
-    auto *k = *reinterpret_cast<OverrideTValue **>(p + off->protoK);
+    auto *k = *reinterpret_cast<AethericTValue **>(p + off->protoK);
     envPushValueOrNil(L, &k[idx - 1]);
     return 1;
 }
@@ -1161,7 +1202,7 @@ static int l_debug_getconstants(lua_State *L) {
     }
     const auto *off = gEnvLua.offsets;
     int32_t sizek = *reinterpret_cast<int32_t *>(p + off->protoSizeK);
-    auto *k = *reinterpret_cast<OverrideTValue **>(p + off->protoK);
+    auto *k = *reinterpret_cast<AethericTValue **>(p + off->protoK);
     gEnvLua.createtable(L, sizek, 0);
     int tblIdx = gEnvLua.gettop(L);
     for (int32_t i = 0; i < sizek; i++) {
@@ -1186,8 +1227,8 @@ static int l_debug_setconstant(lua_State *L) {
     if (!isnum || idx < 1 || idx > sizek) {
         return envRaiseError(L, "constant index out of range");
     }
-    auto *k = *reinterpret_cast<OverrideTValue **>(p + off->protoK);
-    auto *valTv = reinterpret_cast<OverrideTValue *>(gEnvLua.toobject(L, 3));
+    auto *k = *reinterpret_cast<AethericTValue **>(p + off->protoK);
+    auto *valTv = reinterpret_cast<AethericTValue *>(gEnvLua.toobject(L, 3));
     if (valTv) {
         k[idx - 1] = *valTv;
     }
@@ -1199,21 +1240,21 @@ struct ActiveProtoCtx {
     void *targetProto;
     int tableIdx;
     int count;
-    const OverrideOffsets::VersionOffsets *off;
+    const AethericOffsets::VersionOffsets *off;
 };
 
 static bool activeProtoVisitor(void *context, void *page, void *gco) {
     (void)page;
     auto *ctx = reinterpret_cast<ActiveProtoCtx *>(context);
     uint8_t *obj = reinterpret_cast<uint8_t *>(gco);
-    if (obj[1] == OVERRIDE_LUA_TFUNCTION && obj[ctx->off->closureIsC] == 0) {
+    if (obj[1] == AETHERIC_LUA_TFUNCTION && obj[ctx->off->closureIsC] == 0) {
         void *p = *reinterpret_cast<void **>(obj + ctx->off->closureP);
         if (p == ctx->targetProto) {
             gEnvLua.pushnil(ctx->L);
-            auto *tv = reinterpret_cast<OverrideTValue *>(gEnvLua.toobject(ctx->L, -1));
+            auto *tv = reinterpret_cast<AethericTValue *>(gEnvLua.toobject(ctx->L, -1));
             tv->value = reinterpret_cast<uint64_t>(obj);
             tv->extra = 0;
-            tv->tt = OVERRIDE_LUA_TFUNCTION;
+            tv->tt = AETHERIC_LUA_TFUNCTION;
             gEnvLua.rawseti(ctx->L, ctx->tableIdx, ++ctx->count);
         }
     }
@@ -1226,16 +1267,16 @@ static void pushInactiveProtoClosure(lua_State *L, uint8_t *outerCl, uint8_t *su
     void *env = *reinterpret_cast<void **>(outerCl + off->closureEnv);
     uint8_t *newCl = reinterpret_cast<uint8_t *>(gEnvLua.newLclosure(L, nups, env, subProto));
     for (uint8_t i = 0; i < nups; i++) {
-        auto *up = reinterpret_cast<OverrideTValue *>(newCl + off->closureLUprefs) + i;
+        auto *up = reinterpret_cast<AethericTValue *>(newCl + off->closureLUprefs) + i;
         up->value = 0;
         up->extra = 0;
-        up->tt = OVERRIDE_LUA_TNIL;
+        up->tt = AETHERIC_LUA_TNIL;
     }
     gEnvLua.pushnil(L);
-    auto *tv = reinterpret_cast<OverrideTValue *>(gEnvLua.toobject(L, -1));
+    auto *tv = reinterpret_cast<AethericTValue *>(gEnvLua.toobject(L, -1));
     tv->value = reinterpret_cast<uint64_t>(newCl);
     tv->extra = 0;
-    tv->tt = OVERRIDE_LUA_TFUNCTION;
+    tv->tt = AETHERIC_LUA_TFUNCTION;
     if (envIsExecutorClosurePtr(outerCl)) {
         envMarkExecutorClosure(newCl);
     }
@@ -1298,9 +1339,9 @@ static int l_debug_getupvalue(lua_State *L) {
         return 1;
     }
     gEnvLua.pushnil(L);
-    auto *fnTv = reinterpret_cast<OverrideTValue *>(gEnvLua.toobject(L, -1));
+    auto *fnTv = reinterpret_cast<AethericTValue *>(gEnvLua.toobject(L, -1));
     fnTv->value = reinterpret_cast<uint64_t>(cl);
-    fnTv->tt = OVERRIDE_LUA_TFUNCTION;
+    fnTv->tt = AETHERIC_LUA_TFUNCTION;
     const char *nm = gEnvLua.getupvalue(L, -1, idx);
     if (!nm) {
         gEnvLua.settop(L, -2);
@@ -1328,9 +1369,9 @@ static int l_debug_getupvalues(lua_State *L) {
     gEnvLua.createtable(L, nup, 0);
     int tblIdx = gEnvLua.gettop(L);
     gEnvLua.pushnil(L);
-    auto *fnTv = reinterpret_cast<OverrideTValue *>(gEnvLua.toobject(L, -1));
+    auto *fnTv = reinterpret_cast<AethericTValue *>(gEnvLua.toobject(L, -1));
     fnTv->value = reinterpret_cast<uint64_t>(cl);
-    fnTv->tt = OVERRIDE_LUA_TFUNCTION;
+    fnTv->tt = AETHERIC_LUA_TFUNCTION;
     int fnIdx = gEnvLua.gettop(L);
     for (int i = 1; i <= nup; i++) {
         if (gEnvLua.getupvalue(L, fnIdx, i)) {
@@ -1355,9 +1396,9 @@ static int l_debug_setupvalue(lua_State *L) {
         return 0;
     }
     gEnvLua.pushnil(L);
-    auto *fnTv = reinterpret_cast<OverrideTValue *>(gEnvLua.toobject(L, -1));
+    auto *fnTv = reinterpret_cast<AethericTValue *>(gEnvLua.toobject(L, -1));
     fnTv->value = reinterpret_cast<uint64_t>(cl);
-    fnTv->tt = OVERRIDE_LUA_TFUNCTION;
+    fnTv->tt = AETHERIC_LUA_TFUNCTION;
     int fnIdx = gEnvLua.gettop(L);
     gEnvLua.pushvalue(L, 3);
     gEnvLua.setupvalue(L, fnIdx, idx);
@@ -1365,7 +1406,7 @@ static int l_debug_setupvalue(lua_State *L) {
     return 0;
 }
 
-static void getStackRangeAtLevel(lua_State *L, int level, OverrideTValue **outBase, int *outCount) {
+static void getStackRangeAtLevel(lua_State *L, int level, AethericTValue **outBase, int *outCount) {
     const auto *off = gEnvLua.offsets;
     uint8_t *targetCi = resolveCallInfoAtLevel(L, level);
     if (!targetCi) {
@@ -1373,14 +1414,14 @@ static void getStackRangeAtLevel(lua_State *L, int level, OverrideTValue **outBa
         *outCount = 0;
         return;
     }
-    auto *frameBase = *reinterpret_cast<OverrideTValue **>(targetCi);
+    auto *frameBase = *reinterpret_cast<AethericTValue **>(targetCi);
     uint8_t *curCi = *reinterpret_cast<uint8_t **>(reinterpret_cast<uint8_t *>(L) + off->luaStateCi);
-    OverrideTValue *frameLimit = nullptr;
+    AethericTValue *frameLimit = nullptr;
     if (targetCi == curCi) {
-        frameLimit = *reinterpret_cast<OverrideTValue **>(reinterpret_cast<uint8_t *>(L) + off->luaStateTop);
+        frameLimit = *reinterpret_cast<AethericTValue **>(reinterpret_cast<uint8_t *>(L) + off->luaStateTop);
     } else {
         uint8_t *nextCi = targetCi + off->callInfoStride;
-        frameLimit = *reinterpret_cast<OverrideTValue **>(nextCi + off->callInfoFunc);
+        frameLimit = *reinterpret_cast<AethericTValue **>(nextCi + off->callInfoFunc);
     }
     if (!frameBase || !frameLimit || frameLimit < frameBase) {
         *outBase = nullptr;
@@ -1397,13 +1438,13 @@ static int l_debug_getstack(lua_State *L) {
     if (!isnum || level < 0) {
         return envRaiseError(L, "invalid stack level");
     }
-    OverrideTValue *base = nullptr;
+    AethericTValue *base = nullptr;
     int count = 0;
     getStackRangeAtLevel(L, level, &base, &count);
     if (!base) {
         return envRaiseError(L, "stack level out of range");
     }
-    if (gEnvLua.gettop(L) >= 2 && gEnvLua.type(L, 2) == OVERRIDE_LUA_TNUMBER) {
+    if (gEnvLua.gettop(L) >= 2 && gEnvLua.type(L, 2) == AETHERIC_LUA_TNUMBER) {
         int slot = gEnvLua.tointegerx(L, 2, &isnum);
         if (!isnum || slot < 1 || slot > count) {
             gEnvLua.pushnil(L);
@@ -1428,13 +1469,13 @@ static int l_debug_setstack(lua_State *L) {
     int isnum = 0;
     int level = gEnvLua.tointegerx(L, 1, &isnum);
     int slot = gEnvLua.tointegerx(L, 2, &isnum);
-    OverrideTValue *base = nullptr;
+    AethericTValue *base = nullptr;
     int count = 0;
     getStackRangeAtLevel(L, level, &base, &count);
     if (!base || slot < 1 || slot > count) {
         return envRaiseError(L, "stack slot out of range");
     }
-    auto *val = reinterpret_cast<OverrideTValue *>(gEnvLua.toobject(L, 3));
+    auto *val = reinterpret_cast<AethericTValue *>(gEnvLua.toobject(L, 3));
     if (val) {
         base[slot - 1] = *val;
     }
@@ -1453,11 +1494,11 @@ static void pushDebugInfoForClosure(lua_State *L, void *cl) {
     const auto *off = gEnvLua.offsets;
     uint8_t *clBytes = reinterpret_cast<uint8_t *>(cl);
     bool isC = *reinterpret_cast<uint8_t *>(clBytes + off->closureIsC) != 0;
-    DebugOverrideEntry ovCopy;
+    DebugAethericEntry ovCopy;
     bool hasOv = false;
     os_unfair_lock_lock(&gEnvStateLock);
-    auto ovIt = gDebugOverrides.find(cl);
-    if (ovIt != gDebugOverrides.end()) {
+    auto ovIt = gDebugAetherics.find(cl);
+    if (ovIt != gDebugAetherics.end()) {
         ovCopy = ovIt->second;
         hasOv = true;
     }
@@ -1467,9 +1508,9 @@ static void pushDebugInfoForClosure(lua_State *L, void *cl) {
     int tbl = gEnvLua.gettop(L);
 
     gEnvLua.pushnil(L);
-    auto *fnTv = reinterpret_cast<OverrideTValue *>(gEnvLua.toobject(L, -1));
+    auto *fnTv = reinterpret_cast<AethericTValue *>(gEnvLua.toobject(L, -1));
     fnTv->value = reinterpret_cast<uint64_t>(cl);
-    fnTv->tt = OVERRIDE_LUA_TFUNCTION;
+    fnTv->tt = AETHERIC_LUA_TFUNCTION;
     gEnvLua.setfield(L, tbl, "func");
 
     gEnvLua.pushstring(L, isC ? "C" : "Lua");
@@ -1551,8 +1592,8 @@ static int l_debug_getinfo(lua_State *L) {
 
 static int l_debug_getcallstack(lua_State *L) {
     lua_State *target = L;
-    if (gEnvLua.gettop(L) >= 1 && gEnvLua.type(L, 1) == OVERRIDE_LUA_TTHREAD) {
-        auto *tv = reinterpret_cast<OverrideTValue *>(gEnvLua.toobject(L, 1));
+    if (gEnvLua.gettop(L) >= 1 && gEnvLua.type(L, 1) == AETHERIC_LUA_TTHREAD) {
+        auto *tv = reinterpret_cast<AethericTValue *>(gEnvLua.toobject(L, 1));
         if (tv) {
             target = reinterpret_cast<lua_State *>(tv->value);
         }
@@ -1567,8 +1608,8 @@ static int l_debug_getcallstack(lua_State *L) {
         return 1;
     }
     for (uint8_t *cur = ci; cur > baseCi; cur -= off->callInfoStride) {
-        auto *funcTv = *reinterpret_cast<OverrideTValue **>(cur + off->callInfoFunc);
-        if (!funcTv || funcTv->tt != OVERRIDE_LUA_TFUNCTION) {
+        auto *funcTv = *reinterpret_cast<AethericTValue **>(cur + off->callInfoFunc);
+        if (!funcTv || funcTv->tt != AETHERIC_LUA_TFUNCTION) {
             continue;
         }
         pushDebugInfoForClosure(L, reinterpret_cast<void *>(funcTv->value));
@@ -1619,8 +1660,8 @@ static void applyDebugNameToClosure(lua_State *L, void *cl, const char *name, si
         }
     }
     os_unfair_lock_lock(&gEnvStateLock);
-    gDebugOverrides[cl].hasName = true;
-    gDebugOverrides[cl].name.assign(name, len);
+    gDebugAetherics[cl].hasName = true;
+    gDebugAetherics[cl].name.assign(name, len);
     os_unfair_lock_unlock(&gEnvStateLock);
 }
 
@@ -1640,7 +1681,7 @@ static int l_debug_setname(lua_State *L) {
 
 static int l_debug_setinfo(lua_State *L) {
     void *cl = resolveClosureOrLevel(L, 1);
-    if (!cl || gEnvLua.type(L, 2) != OVERRIDE_LUA_TTABLE) {
+    if (!cl || gEnvLua.type(L, 2) != AETHERIC_LUA_TTABLE) {
         return envRaiseError(L, "debug.setinfo expects (function, table)");
     }
     const auto *off = gEnvLua.offsets;
@@ -1649,7 +1690,7 @@ static int l_debug_setinfo(lua_State *L) {
     uint8_t *p = isC ? nullptr : *reinterpret_cast<uint8_t **>(clBytes + off->closureP);
 
     gEnvLua.getfield(L, 2, "name");
-    if (gEnvLua.type(L, -1) == OVERRIDE_LUA_TSTRING) {
+    if (gEnvLua.type(L, -1) == AETHERIC_LUA_TSTRING) {
         size_t len = 0;
         const char *nm = gEnvLua.tolstring(L, -1, &len);
         if (nm) {
@@ -1659,20 +1700,20 @@ static int l_debug_setinfo(lua_State *L) {
     gEnvLua.settop(L, -2);
 
     gEnvLua.getfield(L, 2, "currentline");
-    if (gEnvLua.type(L, -1) == OVERRIDE_LUA_TNUMBER) {
+    if (gEnvLua.type(L, -1) == AETHERIC_LUA_TNUMBER) {
         int line = gEnvLua.tointegerx(L, -1, nullptr);
         if (p) {
             *reinterpret_cast<int32_t *>(p + off->protoLinedefined) = line;
         }
         os_unfair_lock_lock(&gEnvStateLock);
-        gDebugOverrides[cl].hasLine = true;
-        gDebugOverrides[cl].line = line;
+        gDebugAetherics[cl].hasLine = true;
+        gDebugAetherics[cl].line = line;
         os_unfair_lock_unlock(&gEnvStateLock);
     }
     gEnvLua.settop(L, -2);
 
     gEnvLua.getfield(L, 2, "source");
-    if (gEnvLua.type(L, -1) == OVERRIDE_LUA_TSTRING) {
+    if (gEnvLua.type(L, -1) == AETHERIC_LUA_TSTRING) {
         size_t len = 0;
         const char *src = gEnvLua.tolstring(L, -1, &len);
         if (src) {
@@ -1681,8 +1722,8 @@ static int l_debug_setinfo(lua_State *L) {
                 *reinterpret_cast<void **>(p + off->protoSource) = ts;
             }
             os_unfair_lock_lock(&gEnvStateLock);
-            gDebugOverrides[cl].hasSource = true;
-            gDebugOverrides[cl].source.assign(src, len);
+            gDebugAetherics[cl].hasSource = true;
+            gDebugAetherics[cl].source.assign(src, len);
             os_unfair_lock_unlock(&gEnvStateLock);
         }
     }
@@ -1707,7 +1748,7 @@ static int othWrapperEntry(lua_State *L) {
     if (!cl || *reinterpret_cast<uint8_t *>(cl + off->closureNupvalues) < 2) {
         return envRaiseError(L, "oth wrapper missing state");
     }
-    auto *upv = reinterpret_cast<OverrideTValue *>(cl + off->closureCUpvals);
+    auto *upv = reinterpret_cast<AethericTValue *>(cl + off->closureCUpvals);
     int origRef = static_cast<int>(upv[1].value);
     os_unfair_lock_lock(&gEnvStateLock);
     gOthStacks[L].push_back({L, origRef});
@@ -1716,9 +1757,9 @@ static int othWrapperEntry(lua_State *L) {
     envPushValueOrNil(L, &upv[0]);
     gEnvLua.insert(L, 1);
     void *funcPtr = gEnvLua.toobject(L, 1);
-    gEnvLua.luaD_call(L, funcPtr, OVERRIDE_LUA_MULTRET, 1);
+    gEnvLua.luaD_call(L, funcPtr, AETHERIC_LUA_MULTRET, 1);
     uint8_t st = *reinterpret_cast<uint8_t *>(reinterpret_cast<uint8_t *>(L) + off->luaStateStatus);
-    if (st == OVERRIDE_LUA_YIELD || st == OVERRIDE_LUA_BREAK) {
+    if (st == AETHERIC_LUA_YIELD || st == AETHERIC_LUA_BREAK) {
         return -1;
     }
     os_unfair_lock_lock(&gEnvStateLock);
@@ -1731,7 +1772,7 @@ static int othWrapperEntry(lua_State *L) {
 }
 
 static int l_oth_hook(lua_State *L) {
-    if (gEnvLua.type(L, 1) != OVERRIDE_LUA_TFUNCTION || gEnvLua.type(L, 2) != OVERRIDE_LUA_TFUNCTION) {
+    if (gEnvLua.type(L, 1) != AETHERIC_LUA_TFUNCTION || gEnvLua.type(L, 2) != AETHERIC_LUA_TFUNCTION) {
         return envRaiseError(L, "oth.hook expects (target, callback)");
     }
     gEnvLua.pushvalue(L, 1);
@@ -1742,8 +1783,8 @@ static int l_oth_hook(lua_State *L) {
     gEnvLua.pushvalue(L, 2);
     gEnvLua.pushinteger(L, rootRef);
     gEnvLua.pushcclosurek(L, othWrapperEntry, "oth_hook", 2, othWrapperCont);
-    auto *wTv = reinterpret_cast<OverrideTValue *>(gEnvLua.toobject(L, -1));
-    if (wTv && wTv->tt == OVERRIDE_LUA_TFUNCTION) {
+    auto *wTv = reinterpret_cast<AethericTValue *>(gEnvLua.toobject(L, -1));
+    if (wTv && wTv->tt == AETHERIC_LUA_TFUNCTION) {
         envMarkExecutorClosure(reinterpret_cast<void *>(wTv->value));
     }
     int wrapIdx = gEnvLua.gettop(L);
@@ -1767,10 +1808,10 @@ static int l_oth_get_original_thread(lua_State *L) {
         return 1;
     }
     gEnvLua.pushnil(L);
-    auto *tv = reinterpret_cast<OverrideTValue *>(gEnvLua.toobject(L, -1));
+    auto *tv = reinterpret_cast<AethericTValue *>(gEnvLua.toobject(L, -1));
     tv->value = reinterpret_cast<uint64_t>(orig);
     tv->extra = 0;
-    tv->tt = OVERRIDE_LUA_TTHREAD;
+    tv->tt = AETHERIC_LUA_TTHREAD;
     return 1;
 }
 
@@ -1848,7 +1889,7 @@ int envSafePCall(lua_State *L, int nargs, int nresults, int errfunc) {
     uint8_t *base = reinterpret_cast<uint8_t *>(L);
     uint8_t *stack = *reinterpret_cast<uint8_t **>(base + off->luaStateStack);
     uint8_t *top = *reinterpret_cast<uint8_t **>(base + off->luaStateTop);
-    uint8_t *func = top - static_cast<ptrdiff_t>(nargs + 1) * sizeof(OverrideTValue);
+    uint8_t *func = top - static_cast<ptrdiff_t>(nargs + 1) * sizeof(AethericTValue);
     ptrdiff_t oldFunc = func - stack;
     ptrdiff_t ef = 0;
     if (errfunc != 0) {
@@ -1857,12 +1898,12 @@ int envSafePCall(lua_State *L, int nargs, int nresults, int errfunc) {
             ef = efPtr - stack;
         }
     }
-    OverrideLuaCallS c{func, nresults};
+    AethericLuaCallS c{func, nresults};
     return gEnvLua.luaD_pcall(L, gEnvLua.luaF_call, &c, oldFunc, ef);
 }
 
 int envRaiseError(lua_State *L, const char *msg) {
-    gEnvLua.getfield(L, OVERRIDE_LUA_GLOBALSINDEX, "error");
+    gEnvLua.getfield(L, AETHERIC_LUA_GLOBALSINDEX, "error");
     gEnvLua.pushstring(L, msg ? msg : "error");
     gEnvLua.pushinteger(L, 2);
     gEnvLua.call(L, 2, 0);
@@ -1872,16 +1913,16 @@ int envRaiseError(lua_State *L, const char *msg) {
 int envYieldableCall(lua_State *L, int nargs, int nresults) {
     const auto *off = gEnvLua.offsets;
     uint8_t *top = *reinterpret_cast<uint8_t **>(reinterpret_cast<uint8_t *>(L) + off->luaStateTop);
-    void *func = top - static_cast<ptrdiff_t>(nargs + 1) * sizeof(OverrideTValue);
+    void *func = top - static_cast<ptrdiff_t>(nargs + 1) * sizeof(AethericTValue);
     gEnvLua.luaD_call(L, func, nresults, 1);
     uint8_t st = *reinterpret_cast<uint8_t *>(reinterpret_cast<uint8_t *>(L) + off->luaStateStatus);
-    return (st == OVERRIDE_LUA_YIELD || st == OVERRIDE_LUA_BREAK) ? -1 : 0;
+    return (st == AETHERIC_LUA_YIELD || st == AETHERIC_LUA_BREAK) ? -1 : 0;
 }
 
 void envRegisterFunction(lua_State *L, int tableIdx, const char *name, lua_CFunction fn, lua_Continuation cont, int nup) {
     gEnvLua.pushcclosurek(L, fn, name, nup, cont ? cont : passthroughCont);
-    auto *tv = reinterpret_cast<OverrideTValue *>(gEnvLua.toobject(L, -1));
-    if (tv && tv->tt == OVERRIDE_LUA_TFUNCTION) {
+    auto *tv = reinterpret_cast<AethericTValue *>(gEnvLua.toobject(L, -1));
+    if (tv && tv->tt == AETHERIC_LUA_TFUNCTION) {
         envMarkExecutorClosure(reinterpret_cast<void *>(tv->value));
     }
     gEnvLua.setfield(L, tableIdx, name);
@@ -1890,7 +1931,7 @@ void envRegisterFunction(lua_State *L, int tableIdx, const char *name, lua_CFunc
 void envEnsureSubtable(lua_State *L, int rootIdx, const char *name) {
     int absRoot = rootIdx < 0 ? (gEnvLua.gettop(L) + rootIdx + 1) : rootIdx;
     gEnvLua.rawgetfield(L, absRoot, name);
-    if (gEnvLua.type(L, -1) != OVERRIDE_LUA_TTABLE) {
+    if (gEnvLua.type(L, -1) != AETHERIC_LUA_TTABLE) {
         gEnvLua.settop(L, -2);
         gEnvLua.createtable(L, 0, 8);
         gEnvLua.pushvalue(L, -1);
@@ -1920,12 +1961,12 @@ void envRegisterAliases(lua_State *L, const char *const *paths, size_t count, lu
     }
 }
 
-void envPushValueOrNil(lua_State *L, const OverrideTValue *tv) {
+void envPushValueOrNil(lua_State *L, const AethericTValue *tv) {
     gEnvLua.pushnil(L);
-    if (!tv || tv->tt == OVERRIDE_LUA_TNONE || tv->tt == OVERRIDE_LUA_TNIL) {
+    if (!tv || tv->tt == AETHERIC_LUA_TNONE || tv->tt == AETHERIC_LUA_TNIL) {
         return;
     }
-    auto *dst = reinterpret_cast<OverrideTValue *>(gEnvLua.toobject(L, -1));
+    auto *dst = reinterpret_cast<AethericTValue *>(gEnvLua.toobject(L, -1));
     if (dst) {
         *dst = *tv;
     }
@@ -1936,13 +1977,15 @@ bool envIsExecutorThread(lua_State *L) {
         return false;
     }
     const auto *off = gEnvLua.offsets;
-    uint8_t *extra = reinterpret_cast<uint8_t *>(gEnvLua.getthreaddata(L));
-    if (!extra) {
+    uintptr_t extraAddr = reinterpret_cast<uintptr_t>(gEnvLua.getthreaddata(L));
+    uintptr_t stripped = extraAddr & 0x00FFFFFFFFFFFFFFULL;
+    if (stripped < 0x100000000ULL || stripped >= 0x0000800000000000ULL || (stripped & 0x7ULL) != 0) {
         return false;
     }
+    uint8_t *extra = reinterpret_cast<uint8_t *>(extraAddr);
     uint64_t caps = *reinterpret_cast<uint64_t *>(extra + off->extraCapabilities);
     void *scriptPtr = *reinterpret_cast<void **>(extra + off->extraScript);
-    return (caps & OVERRIDE_EXECUTOR_CAP_BIT) != 0 && scriptPtr == nullptr;
+    return (caps & AETHERIC_EXECUTOR_CAP_BIT) != 0 && scriptPtr == nullptr;
 }
 
 void envMarkExecutorThread(lua_State *L) {
@@ -1954,7 +1997,7 @@ void envMarkExecutorThread(lua_State *L) {
     if (!extra) {
         return;
     }
-    *reinterpret_cast<uint64_t *>(extra + off->extraCapabilities) = OVERRIDE_FULL_CAPS;
+    *reinterpret_cast<uint64_t *>(extra + off->extraCapabilities) = AETHERIC_FULL_CAPS;
     *reinterpret_cast<void **>(extra + off->extraScript) = nullptr;
     *reinterpret_cast<void **>(extra + off->extraScript + 8) = nullptr;
 }
@@ -1989,7 +2032,7 @@ bool envIsExecutorClosurePtr(const void *cl) {
         return false;
     }
     const void *caps = *reinterpret_cast<const void *const *>(proto + off->protoCaps);
-    if (caps && *reinterpret_cast<const uint64_t *>(caps) == OVERRIDE_FULL_CAPS) {
+    if (caps && *reinterpret_cast<const uint64_t *>(caps) == AETHERIC_FULL_CAPS) {
         return true;
     }
     return false;
@@ -2049,7 +2092,7 @@ NSString *envPersistentHWID(void) {
         return cached;
     }
     NSUserDefaults *ud = [NSUserDefaults standardUserDefaults];
-    NSString *saved = [ud stringForKey:@"OverridePersistentHWID"];
+    NSString *saved = [ud stringForKey:@"AethericPersistentHWID"];
     if (!saved || saved.length < 16) {
         NSUUID *idfv = [[UIDevice currentDevice] identifierForVendor];
         NSString *raw = idfv ? idfv.UUIDString : [[NSUUID UUID] UUIDString];
@@ -2058,14 +2101,14 @@ NSString *envPersistentHWID(void) {
         CC_SHA256(utf8.bytes, static_cast<CC_LONG>(utf8.length), digest);
         std::string hex = envHashSHA384Hex(digest, sizeof(digest));
         saved = [NSString stringWithUTF8String:hex.c_str()];
-        [ud setObject:saved forKey:@"OverridePersistentHWID"];
+        [ud setObject:saved forKey:@"AethericPersistentHWID"];
         [ud synchronize];
     }
     cached = saved;
     return cached;
 }
 
-void OverrideRegisterEnvAPI(lua_State *L, const OverrideLuaAPI *api) {
+void AethericRegisterEnvAPI(lua_State *L, const AethericLuaAPI *api) {
     if (!L || !api) {
         return;
     }
@@ -2084,7 +2127,7 @@ void OverrideRegisterEnvAPI(lua_State *L, const OverrideLuaAPI *api) {
         gGenvRef = 0;
     }
 
-    gEnvLua.pushvalue(L, OVERRIDE_LUA_GLOBALSINDEX);
+    gEnvLua.pushvalue(L, AETHERIC_LUA_GLOBALSINDEX);
     gRenvRef = gEnvLua.ref(L, -1);
     gEnvLua.settop(L, -2);
 
@@ -2101,7 +2144,7 @@ void OverrideRegisterEnvAPI(lua_State *L, const OverrideLuaAPI *api) {
     int rDebugIdx = gEnvLua.gettop(L);
     gEnvLua.createtable(L, 0, 32);
     int eDebugIdx = gEnvLua.gettop(L);
-    if (gEnvLua.type(L, rDebugIdx) == OVERRIDE_LUA_TTABLE) {
+    if (gEnvLua.type(L, rDebugIdx) == AETHERIC_LUA_TTABLE) {
         gEnvLua.createtable(L, 0, 1);
         gEnvLua.pushvalue(L, rDebugIdx);
         gEnvLua.setfield(L, -2, "__index");
@@ -2186,7 +2229,7 @@ void OverrideRegisterEnvAPI(lua_State *L, const OverrideLuaAPI *api) {
     envInstallEngineHooks();
 }
 
-void OverrideAttachThreadEnv(lua_State *L) {
+void AethericAttachThreadEnv(lua_State *L) {
     if (!L || !envHasApi() || gGenvRef == 0) {
         return;
     }
@@ -2199,30 +2242,30 @@ void OverrideAttachThreadEnv(lua_State *L) {
     gEnvLua.getref(L, gGenvRef);
     gEnvLua.setfield(L, -2, "__index");
     gEnvLua.setmetatable(L, threadEnv);
-    gEnvLua.replace(L, OVERRIDE_LUA_GLOBALSINDEX);
+    gEnvLua.replace(L, AETHERIC_LUA_GLOBALSINDEX);
     gEnvLua.settop(L, savedTop);
 }
 
-void OverridePumpEnvFrame(lua_State *L) {
+void AethericPumpEnvFrame(lua_State *L) {
     if (!L || !envHasApi()) {
         return;
     }
     envPumpNetworkingAndDrawingFrame(L);
 }
 
-void OverridePushGenv(lua_State *L) {
+void AethericPushGenv(lua_State *L) {
     if (!L || !envHasApi() || gGenvRef == 0) {
         return;
     }
     gEnvLua.getref(L, gGenvRef);
 }
 
-void OverrideResetEnvAPI(void) {
+void AethericResetEnvAPI(void) {
     os_unfair_lock_lock(&gEnvStateLock);
     gHookedClosures.clear();
     gExecutorClosures.clear();
     gNewCClosures.clear();
-    gDebugOverrides.clear();
+    gDebugAetherics.clear();
     gOthStacks.clear();
     os_unfair_lock_unlock(&gEnvStateLock);
     gHookTrampolineProtoRef = 0;
