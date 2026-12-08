@@ -131,16 +131,28 @@ static int newcclosureEntry(lua_State *L) {
     if (!cl) {
         return envRaiseError(L, "newcclosure missing active closure");
     }
-    int targetRef = envGetNewCClosureTargetRef(cl);
-    if (targetRef != 0) {
-        gEnvLua.getref(L, targetRef);
-    } else {
-        uint8_t nup = *reinterpret_cast<uint8_t *>(cl + off->closureNupvalues);
-        if (nup < 1) {
-            return envRaiseError(L, "newcclosure missing target upvalue");
-        }
+    uint8_t nup = *reinterpret_cast<uint8_t *>(cl + off->closureNupvalues);
+    bool pushed = false;
+    if (nup >= 1) {
         auto *upv = reinterpret_cast<AethericTValue *>(cl + off->closureCUpvals);
-        envPushValueOrNil(L, &upv[0]);
+        if (upv[0].tt == AETHERIC_LUA_TFUNCTION) {
+            envPushValueOrNil(L, &upv[0]);
+            pushed = true;
+        }
+    }
+    if (!pushed) {
+        int targetRef = envGetNewCClosureTargetRef(cl);
+        if (targetRef != 0) {
+            gEnvLua.getref(L, targetRef);
+            if (gEnvLua.type(L, -1) == AETHERIC_LUA_TFUNCTION) {
+                pushed = true;
+            } else {
+                gEnvLua.settop(L, -2);
+            }
+        }
+    }
+    if (!pushed) {
+        return envRaiseError(L, "newcclosure missing target function");
     }
     gEnvLua.insert(L, 1);
     void *funcPtr = gEnvLua.toobject(L, 1);
@@ -1414,7 +1426,7 @@ static void getStackRangeAtLevel(lua_State *L, int level, AethericTValue **outBa
         *outCount = 0;
         return;
     }
-    auto *frameBase = *reinterpret_cast<AethericTValue **>(targetCi);
+    auto *frameBase = *reinterpret_cast<AethericTValue **>(targetCi + 0x10);
     uint8_t *curCi = *reinterpret_cast<uint8_t **>(reinterpret_cast<uint8_t *>(L) + off->luaStateCi);
     AethericTValue *frameLimit = nullptr;
     if (targetCi == curCi) {
@@ -1423,13 +1435,22 @@ static void getStackRangeAtLevel(lua_State *L, int level, AethericTValue **outBa
         uint8_t *nextCi = targetCi + off->callInfoStride;
         frameLimit = *reinterpret_cast<AethericTValue **>(nextCi + off->callInfoFunc);
     }
-    if (!frameBase || !frameLimit || frameLimit < frameBase) {
+    auto *stackStart = *reinterpret_cast<AethericTValue **>(reinterpret_cast<uint8_t *>(L) + off->luaStateStack);
+    auto *lTop = *reinterpret_cast<AethericTValue **>(reinterpret_cast<uint8_t *>(L) + off->luaStateTop);
+    if (!frameBase || !frameLimit || !stackStart || !lTop || frameBase < stackStart || frameLimit < frameBase) {
         *outBase = nullptr;
         *outCount = 0;
         return;
     }
+    if (frameLimit > lTop) {
+        frameLimit = lTop;
+    }
+    int n = static_cast<int>(frameLimit - frameBase);
+    if (n > 256) {
+        n = 256;
+    }
     *outBase = frameBase;
-    *outCount = static_cast<int>(frameLimit - frameBase);
+    *outCount = n;
 }
 
 static int l_debug_getstack(lua_State *L) {
@@ -1450,13 +1471,19 @@ static int l_debug_getstack(lua_State *L) {
             gEnvLua.pushnil(L);
             return 1;
         }
-        envPushValueOrNil(L, &base[slot - 1]);
+        AethericTValue copy = base[slot - 1];
+        envPushValueOrNil(L, &copy);
         return 1;
+    }
+    std::vector<AethericTValue> snapshot;
+    snapshot.reserve(static_cast<size_t>(count));
+    for (int i = 0; i < count; i++) {
+        snapshot.push_back(base[i]);
     }
     gEnvLua.createtable(L, count, 0);
     int tblIdx = gEnvLua.gettop(L);
     for (int i = 0; i < count; i++) {
-        envPushValueOrNil(L, &base[i]);
+        envPushValueOrNil(L, &snapshot[static_cast<size_t>(i)]);
         gEnvLua.rawseti(L, tblIdx, i + 1);
     }
     return 1;
@@ -1472,7 +1499,10 @@ static int l_debug_setstack(lua_State *L) {
     AethericTValue *base = nullptr;
     int count = 0;
     getStackRangeAtLevel(L, level, &base, &count);
-    if (!base || slot < 1 || slot > count) {
+    if (!base) {
+        return envRaiseError(L, "stack level out of range");
+    }
+    if (slot < 1 || slot > count) {
         return envRaiseError(L, "stack slot out of range");
     }
     auto *val = reinterpret_cast<AethericTValue *>(gEnvLua.toobject(L, 3));

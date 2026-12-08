@@ -176,8 +176,12 @@ static lua_CFunction sOrigBindC = nullptr;
 static lua_CFunction sOrigUnbindC = nullptr;
 static lua_CFunction sOrigRequireC = nullptr;
 static void *sGameInstancePtr = nullptr;
+static uint32_t sRuntimeSignalTag = 0;
 
 static uint32_t getLuaSignalTagSafe(void) {
+    if (sRuntimeSignalTag != 0) {
+        return sRuntimeSignalTag;
+    }
     const auto *off = gEnvLua.offsets;
     if (!off || !off->luaSignalTagPtr) {
         return 0;
@@ -190,10 +194,20 @@ static void **extractLuaSignalSafe(lua_State *L, int idx) {
         return nullptr;
     }
     uint32_t tag = getLuaSignalTagSafe();
-    if (!tag || !gEnvLua.touserdatatagged) {
-        return nullptr;
+    if (tag && gEnvLua.touserdatatagged) {
+        void **res = reinterpret_cast<void **>(gEnvLua.touserdatatagged(L, idx, static_cast<int>(tag)));
+        if (res) {
+            return res;
+        }
     }
-    return reinterpret_cast<void **>(gEnvLua.touserdatatagged(L, idx, static_cast<int>(tag)));
+    const auto *off = gEnvLua.offsets;
+    if (off && off->toLuaSignal) {
+        auto toSig = reinterpret_cast<FnToLuaSignal>(envAtRva(off->toLuaSignal));
+        if (toSig) {
+            return reinterpret_cast<void **>(toSig(L, idx));
+        }
+    }
+    return nullptr;
 }
 
 static int hookForwardCont(lua_State *L, int status) {
@@ -256,7 +270,25 @@ static int hook_onNamecallLua(lua_State *L) {
     if (sOrigNamecallC) {
         return sOrigNamecallC(L);
     }
-    return forwardOrigYieldable(L, sOrigNamecallRef);
+    if (sOrigNamecallRef != 0) {
+        return forwardOrigYieldable(L, sOrigNamecallRef);
+    }
+    if (!ts) {
+        return envRaiseError(L, "No namecall method");
+    }
+    const char *method = reinterpret_cast<const char *>(ts + off->tstringData);
+    gEnvLua.getfield(L, 1, method);
+    if (gEnvLua.type(L, -1) != AETHERIC_LUA_TFUNCTION) {
+        return envRaiseError(L, "attempt to call a non-function value");
+    }
+    gEnvLua.insert(L, 1);
+    void *fnPtr = gEnvLua.toobject(L, 1);
+    gEnvLua.luaD_call(L, fnPtr, AETHERIC_LUA_MULTRET, 1);
+    uint8_t st = *reinterpret_cast<uint8_t *>(reinterpret_cast<uint8_t *>(L) + off->luaStateStatus);
+    if (st == AETHERIC_LUA_YIELD || st == AETHERIC_LUA_BREAK) {
+        return -1;
+    }
+    return gEnvLua.gettop(L);
 }
 
 static int hook_onNewIndexLua(lua_State *L) {
@@ -2236,10 +2268,46 @@ static void installLazyLuaHooks(lua_State *L) {
         patchDirectOrHook(-1, hook_onIndexLua, "index_hook", &sOrigIndexC, &sOrigIndexRef);
         gEnvLua.settop(L, mtIdx);
 
+        gEnvLua.getfield(L, mtIdx, "__newindex");
+        patchDirectOrHook(-1, hook_onNewIndexLua, "newindex_hook", &sOrigNewIndexC, &sOrigNewIndexRef);
+        gEnvLua.settop(L, mtIdx);
+
         gEnvLua.getfield(L, mtIdx, "__namecall");
-        patchDirectOrHook(-1, hook_onNamecallLua, "namecall_hook", &sOrigNamecallC, &sOrigNamecallRef);
+        if (gEnvLua.type(L, -1) == AETHERIC_LUA_TFUNCTION) {
+            patchDirectOrHook(-1, hook_onNamecallLua, "namecall_hook", &sOrigNamecallC, &sOrigNamecallRef);
+        } else {
+            gEnvLua.settop(L, mtIdx);
+            int wasRO = gEnvLua.getreadonly ? gEnvLua.getreadonly(L, mtIdx) : 0;
+            if (wasRO && gEnvLua.setreadonly) {
+                gEnvLua.setreadonly(L, mtIdx, 0);
+            }
+            gEnvLua.pushcclosurek(L, hook_onNamecallLua, "namecall_hook", 0, hookForwardCont);
+            gEnvLua.rawsetfield(L, mtIdx, "__namecall");
+            if (wasRO && gEnvLua.setreadonly) {
+                gEnvLua.setreadonly(L, mtIdx, 1);
+            }
+        }
         gEnvLua.settop(L, gameIdx);
     }
+
+    gEnvLua.getfield(L, gameIdx, "Changed");
+    if (gEnvLua.type(L, -1) == AETHERIC_LUA_TUSERDATA) {
+        int sigIdx = gEnvLua.gettop(L);
+        if (sRuntimeSignalTag == 0 && gEnvLua.getuserdatatag) {
+            int st = gEnvLua.getuserdatatag(L, sigIdx);
+            if (st > 0) {
+                sRuntimeSignalTag = static_cast<uint32_t>(st);
+            }
+        }
+        gEnvLua.getfield(L, sigIdx, "Connect");
+        patchDirectOrHook(-1, hook_luaSignalConnect, "connect_hook", &sOrigConnectC, &sOrigConnectRef);
+        gEnvLua.settop(L, sigIdx);
+
+        gEnvLua.getfield(L, sigIdx, "Once");
+        patchDirectOrHook(-1, hook_luaSignalOnce, "once_hook", &sOrigOnceC, &sOrigOnceRef);
+        gEnvLua.settop(L, sigIdx);
+    }
+    gEnvLua.settop(L, gameIdx);
 
     gEnvLua.settop(L, startTop);
     gLazyLuaHooksInstalled = true;
